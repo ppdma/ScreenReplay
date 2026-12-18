@@ -43,6 +43,9 @@ struct RecordingState {
     int encWidth = 0, encHeight = 0;
     int srcWidth = 0, srcHeight = 0;
     std::string codecName;
+    int avgQp = 0;               // last reported NVENC average QP
+    int adaptiveLevel = 0;       // 0 = configured preset, >0 = accelerated due to dropped frames
+    std::string activePreset;    // preset currently used by the encoder chain
     AudioEngine::Stats audio;
     std::wstring lastError;
 

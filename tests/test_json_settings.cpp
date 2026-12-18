@@ -98,6 +98,7 @@ TEST_CASE(settings_save_load_roundtrip) {
             s.triggers.customHotkeys.push_back({"Epic moment", "Ctrl+Alt+F11", 20, 5, true});
             s.recording.organizeByGame = false;
             s.performance.maxQueuePackets = 256;
+            s.general.autoUpdate = false;
         });
         CHECK(sm.Save());
     }
@@ -127,6 +128,7 @@ TEST_CASE(settings_save_load_roundtrip) {
         CHECK_EQ(s.triggers.customHotkeys[0].postSeconds, 5);
         CHECK(!s.recording.organizeByGame);
         CHECK_EQ(s.performance.maxQueuePackets, 256);
+        CHECK(!s.general.autoUpdate);
     }
     DeleteFileW(file.c_str());
 }

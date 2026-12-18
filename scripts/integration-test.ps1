@@ -116,8 +116,20 @@ if ($np.MainWindowHandle -ne 0) {
     Check "window capture (WGC): notepad window handle available" $false ""
 }
 
+# 9. Clip editor: exact trim + annotations export (FFmpeg decode -> GDI+ overlay -> NVENC)
+$d9 = Join-Path $OutDir "clip_edit"; New-Item -ItemType Directory -Force -Path $d9 | Out-Null
+if ($recFile -ne $null) {
+    $edited = Join-Path $d9 "edited.mp4"
+    $o = Invoke-Cli @("edit", $recFile.FullName, $edited, "--start", "0.5", "--end", "2.0", "--demo", "--codec", "h264", "--bitrate", "6")
+    $p = Invoke-Cli @("probe", $edited)
+    $dur = Num $p "DURATION"
+    Check "clip editor: exact trim 0.5-2.0s with annotations exported via NVENC (duration $dur)" ($o -match "RESULT=OK" -and $p -match "RESULT=OK" -and $p -match "SIZE=1280x720" -and $dur -ge 1.3 -and $dur -le 1.7) ($o + $p)
+} else {
+    Check "clip editor: source recording available" $false ""
+}
+
 if ($IncludeSlow) {
-    # 9. Automatic splitting of long recordings (split every 1 minute, 68 seconds total)
+    # 10. Automatic splitting of long recordings (split every 1 minute, 68 seconds total)
     $d8 = Join-Path $OutDir "split"; New-Item -ItemType Directory -Force -Path $d8 | Out-Null
     $o = Invoke-Cli @("record", "--sec", "68", "--split", "1", "--codec", "h264", "--res", "1280x720", "--fps", "30", "--bitrate", "6", "--sys", "0", "--container", "mp4", "--save-dir", $d8, "--no-organize")
     $parts = @(Get-ChildItem $d8 -Filter "*.mp4")

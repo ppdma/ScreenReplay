@@ -16,6 +16,13 @@
 
 namespace sr {
 
+std::string AdaptivePresetName(const std::string& basePreset, int fasterSteps) {
+    int n = 4;
+    if (basePreset.size() == 2 && basePreset[0] == 'P' && basePreset[1] >= '1' && basePreset[1] <= '7') n = basePreset[1] - '0';
+    n = std::clamp(n - std::max(0, fasterSteps), 1, 7);
+    return std::string("P") + std::to_string(n);
+}
+
 using Microsoft::WRL::ComPtr;
 
 struct VideoPipeline::Impl {
@@ -72,6 +79,14 @@ struct VideoPipeline::Impl {
         int64_t winFrames = 0;
         int64_t winBytes = 0;
         DWORD backoffMs = 200;
+
+        // Adaptive preset state: local to the capture thread.
+        int adaptiveLevel = 0;
+        int64_t adWinStartUs = 0;
+        int64_t adFrames = 0;
+        int64_t adDropped = 0;
+        int64_t lastDropUs = 0;
+        int64_t lastAdaptiveChangeUs = 0;
 
         auto closeChain = [&]() {
             encoder.Close();
@@ -133,7 +148,7 @@ struct VideoPipeline::Impl {
             nc.rc = cfg.rc;
             nc.cqp = cfg.cqp;
             nc.gopLength = std::max(1, cfg.keyframeIntervalSec * cfg.fps);
-            nc.preset = cfg.preset;
+            nc.preset = AdaptivePresetName(cfg.preset, adaptiveLevel);
             nc.lookahead = cfg.lookahead;
             if (!encoder.Open(capture.Device(), nc, &err)) {
                 SetError(L"NVENC: " + Utf8ToWide(err));
@@ -160,6 +175,8 @@ struct VideoPipeline::Impl {
                 stats.encWidth = encW;
                 stats.encHeight = encH;
                 stats.haveVideoStream = false;
+                stats.activePreset = nc.preset;
+                stats.adaptiveLevel = adaptiveLevel;
             }
             chainReady = true;
             SetError(L"");
@@ -330,6 +347,7 @@ struct VideoPipeline::Impl {
                 }
             }
             ++winFrames;
+            ++adFrames;
             winBytes += static_cast<int64_t>(pkt->data.size());
             ++totalEncoded;
             if (cb) cb(std::move(pkt));
@@ -337,23 +355,58 @@ struct VideoPipeline::Impl {
             const int64_t now = NowUs();
             if (now - winStartUs >= 1000000) {
                 const double sec = static_cast<double>(now - winStartUs) / 1e6;
+                const int qp = encoder.GetStats().avgQp;
                 std::lock_guard<std::mutex> lk(mu);
                 stats.encodeFps = static_cast<double>(winFrames) / sec;
                 stats.bitrateKbps = static_cast<double>(winBytes) * 8.0 / 1000.0 / sec;
                 stats.encodedFrames = totalEncoded;
                 stats.audioRunning = audioStarted;
                 stats.audio = audio.GetStats();
+                if (qp > 0) stats.avgQp = qp;
                 winStartUs = now;
                 winFrames = 0;
                 winBytes = 0;
+            }
+
+            // Adaptive load shedding: measured over 5-second windows. When >= 3% of frames are skipped
+            // (and at least 3 frames), switch the encoder to one step faster preset (P4 -> P3 -> ... -> P1).
+            // After 30 seconds without skipped frames restore one step (never below the configured preset).
+            if (cfg.adaptive && now - adWinStartUs >= 5000000) {
+                const int64_t totalAd = adFrames + adDropped;
+                const double ratio = totalAd > 0 ? static_cast<double>(adDropped) / static_cast<double>(totalAd) : 0.0;
+                bool rebuild = false;
+                if (ratio >= 0.03 && adDropped >= 3 && adaptiveLevel < 3 && now - lastAdaptiveChangeUs >= 12000000) {
+                    ++adaptiveLevel;
+                    lastAdaptiveChangeUs = now;
+                    SR_INFO("adaptive: dropped %lld of %lld frames in 5 s, switching to faster preset %s", static_cast<long long>(adDropped),
+                            static_cast<long long>(totalAd), AdaptivePresetName(cfg.preset, adaptiveLevel).c_str());
+                    rebuild = true;
+                } else if (adaptiveLevel > 0 && adDropped == 0 && now - lastDropUs >= 30000000 && now - lastAdaptiveChangeUs >= 15000000) {
+                    --adaptiveLevel;
+                    lastAdaptiveChangeUs = now;
+                    SR_INFO("adaptive: no dropped frames for 30 s, restoring preset %s", AdaptivePresetName(cfg.preset, adaptiveLevel).c_str());
+                    rebuild = true;
+                }
+                adWinStartUs = now;
+                adFrames = 0;
+                adDropped = 0;
+                if (rebuild) {
+                    if (!buildChain()) {
+                        closeAll();
+                        if (WaitInterruptible(backoffMs)) break;
+                    }
+                    continue;  // next frame is encoded by the rebuilt chain (new encoder starts with an IDR)
+                }
             }
 
             // Next CFR deadline. If we fell behind by more than one frame, skip ahead instead of bursting.
             const int64_t expected = (NowUs() - originUs) * static_cast<int64_t>(cfg.fps) / 1000000;
             int64_t nextFrame = frameIndex + 1;
             if (expected > nextFrame + 1) {
-                totalDropped += (expected - nextFrame);
-                nextFrame = expected;
+                const int64_t skipped = expected - nextFrame;
+                totalDropped += skipped;
+                adDropped += skipped;
+                lastDropUs = NowUs();
                 std::lock_guard<std::mutex> lk(mu);
                 stats.droppedFrames = totalDropped;
             }

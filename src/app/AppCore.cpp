@@ -22,6 +22,8 @@ struct AppCore::Impl {
     std::unique_ptr<ProcessWatcher> processWatcher;
     std::unique_ptr<PerformanceMonitor> perf;
     std::unique_ptr<GalleryManager> gallery;
+    std::unique_ptr<UpdateChecker> updates;
+    bool portableMode = false;
 
     // Auto-start rules state (guarded by autoMu). The watcher thread calls OnAutoRuleEvent().
     std::mutex autoMu;
@@ -272,6 +274,13 @@ bool AppCore::Initialize(const std::wstring& settingsPath) {
     d.perf = std::make_unique<PerformanceMonitor>();
     d.perf->Init(StorageManager::ResolveSaveDir(d.settings->Snapshot()));
     d.gallery = std::make_unique<GalleryManager>(StorageManager::ResolveSaveDir(d.settings->Snapshot()));
+    d.portableMode = FileExists(JoinPath(ExeDir(), L"portable.flag"));
+    d.updates = std::make_unique<UpdateChecker>();
+    d.updates->Configure(SR_VERSION, JoinPath(DefaultDataDir(), L"updates"), [this](const UpdateStatus&) {
+        Impl& di = *impl_;
+        if (!di.shuttingDown.load() && di.owner && di.owner->OnStateChanged) di.owner->OnStateChanged();
+    });
+    d.updates->StartAutoCheck(d.settings->Snapshot().general.autoUpdate, d.portableMode);
     d.hardware = d.recorder->Hardware();
     d.displays = HardwareDetector::EnumerateDisplays();
     d.audioDevices = EnumerateAudioDevices();
@@ -283,6 +292,7 @@ void AppCore::Shutdown() {
     Impl& d = *impl_;
     if (!d.initialized) return;
     d.shuttingDown.store(true);
+    if (d.updates) d.updates->Shutdown();
     if (d.processWatcher) d.processWatcher->Shutdown();
     if (d.triggers) d.triggers->Shutdown();
     if (d.hotkeys) d.hotkeys->Shutdown();
@@ -294,6 +304,7 @@ void AppCore::Shutdown() {
     d.recorder.reset();
     d.perf.reset();
     d.gallery.reset();
+    d.updates.reset();
     d.settings.reset();
     d.initialized = false;
     OnNotify = nullptr;
@@ -328,6 +339,10 @@ bool AppCore::ApplySettings(Settings newSettings, std::wstring* err) {
     if (d.processWatcher) d.processWatcher->ApplyRules(newSettings.autoRules);
     d.gallery->SetSaveDir(StorageManager::ResolveSaveDir(newSettings));
     d.perf->Init(StorageManager::ResolveSaveDir(newSettings));
+    if (d.updates && old.general.autoUpdate != newSettings.general.autoUpdate) {
+        d.portableMode = FileExists(JoinPath(ExeDir(), L"portable.flag"));
+        d.updates->StartAutoCheck(newSettings.general.autoUpdate, d.portableMode);
+    }
     if (d.displays.empty()) d.displays = HardwareDetector::EnumerateDisplays();
     if (d.audioDevices.empty()) d.audioDevices = EnumerateAudioDevices();
     if (err) err->clear();
@@ -483,6 +498,7 @@ HotkeyManager& AppCore::Hotkeys() { return *impl_->hotkeys; }
 EventTriggerEngine& AppCore::Triggers() { return *impl_->triggers; }
 PerformanceMonitor& AppCore::PerfMon() { return *impl_->perf; }
 GalleryManager& AppCore::Gallery() { return *impl_->gallery; }
+UpdateChecker& AppCore::Updates() { return *impl_->updates; }
 const HardwareInfo& AppCore::Hardware() { return impl_->hardware; }
 const std::vector<DisplayInfo>& AppCore::Displays() { return impl_->displays; }
 const std::vector<AudioDeviceInfo>& AppCore::AudioDevices() { return impl_->audioDevices; }

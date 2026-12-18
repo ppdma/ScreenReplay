@@ -1,4 +1,4 @@
-; ScreenReplay NSIS installer script (NSIS 3.x, Unicode).
+﻿; ScreenReplay NSIS installer script (NSIS 3.x, Unicode).
 ; Build: makensis /DAPP_VERSION=0.1.0 /DOUT_DIR=..\dist ScreenReplay.nsi
 ; Requires the staged folder ..\dist\ScreenReplay-<version>-win64 produced by scripts\package.ps1.
 
@@ -6,7 +6,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-    !define APP_VERSION "0.2.1"
+    !define APP_VERSION "0.3.0"
 !endif
 !ifndef OUT_DIR
     !define OUT_DIR "..\dist"

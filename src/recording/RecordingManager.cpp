@@ -118,6 +118,7 @@ struct RecordingManager::Impl {
         c.preset = s.video.encoderPreset;
         c.lookahead = s.video.lookahead;
         c.gpuScaling = s.video.gpuScaling;
+        c.adaptive = s.performance.adaptive;
         const AudioSettings& a = s.audio;
         c.audio.systemEnabled = a.systemEnabled;
         c.audio.systemGain = a.systemGain;
@@ -376,6 +377,7 @@ struct RecordingManager::Impl {
             x.captureCursor != y.captureCursor || x.encoderPreset != y.encoderPreset || x.keyframeIntervalSec != y.keyframeIntervalSec ||
             x.lookahead != y.lookahead || x.splitMinutes != y.splitMinutes || x.captureMode != y.captureMode || x.windowHandle != y.windowHandle)
             return true;
+        if (a.performance.adaptive != b.performance.adaptive) return true;
         const AudioSettings& p = a.audio;
         const AudioSettings& q = b.audio;
         if (p.systemEnabled != q.systemEnabled || p.micEnabled != q.micEnabled || p.micDeviceId != q.micDeviceId || p.appEnabled != q.appEnabled ||
@@ -767,6 +769,9 @@ RecordingState RecordingManager::GetState() const {
     s.srcWidth = ps.srcWidth;
     s.srcHeight = ps.srcHeight;
     s.audioRunning = ps.audioRunning;
+    s.avgQp = ps.avgQp;
+    s.adaptiveLevel = ps.adaptiveLevel;
+    s.activePreset = ps.activePreset;
     s.audio = ps.audio;
     s.lastError = ps.lastError;
     const VideoStreamInfo vs = d.pipeline.StreamInfo();

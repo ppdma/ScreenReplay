@@ -22,6 +22,7 @@ Json ToJson(const Settings& s) {
         g.Set("startMinimized", s.general.startMinimized);
         g.Set("closeToTray", s.general.closeToTray);
         g.Set("startReplayOnLaunch", s.general.startReplayOnLaunch);
+        g.Set("autoUpdate", s.general.autoUpdate);
         g.Set("uiLanguage", s.general.uiLanguage);
         j.Set("general", g);
     }
@@ -163,6 +164,7 @@ Settings FromJson(const Json& j) {
         s.general.startMinimized = g->GetBool("startMinimized", s.general.startMinimized);
         s.general.closeToTray = g->GetBool("closeToTray", s.general.closeToTray);
         s.general.startReplayOnLaunch = g->GetBool("startReplayOnLaunch", s.general.startReplayOnLaunch);
+        s.general.autoUpdate = g->GetBool("autoUpdate", s.general.autoUpdate);
         s.general.uiLanguage = g->GetString("uiLanguage", s.general.uiLanguage);
     }
     if (const Json* v = j.Find("video")) {

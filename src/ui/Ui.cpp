@@ -94,6 +94,40 @@ void Ui::Dot(float cx, float cy, float r, uint32_t color) {
     if (b) rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), b);
 }
 
+void Ui::FillEllipse(float cx, float cy, float rx, float ry, uint32_t color) {
+    if (rx <= 0 || ry <= 0) return;
+    ID2D1SolidColorBrush* b = Brush(color);
+    if (b) rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), b);
+}
+
+void Ui::StrokeEllipse(float cx, float cy, float rx, float ry, uint32_t color, float thickness) {
+    if (rx <= 0 || ry <= 0) return;
+    ID2D1SolidColorBrush* b = Brush(color);
+    if (b) rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), b, thickness);
+}
+
+void Ui::Line(float x1, float y1, float x2, float y2, uint32_t color, float thickness) {
+    ID2D1SolidColorBrush* b = Brush(color);
+    if (b) rt_->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), b, thickness);
+}
+
+void Ui::FillTriangle(float x1, float y1, float x2, float y2, float x3, float y3, uint32_t color) {
+    ID2D1SolidColorBrush* b = Brush(color);
+    if (!b) return;
+    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+    rt_->GetFactory(&factory);
+    if (!factory) return;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;
+    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) return;
+    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink)) || !sink) return;
+    sink->BeginFigure(D2D1::Point2F(x1, y1), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(x2, y2));
+    sink->AddLine(D2D1::Point2F(x3, y3));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    if (SUCCEEDED(sink->Close())) rt_->FillGeometry(geo.Get(), b);
+}
+
 void Ui::PushClip(float x, float y, float w, float h) {
     rt_->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     ++clipDepth_;

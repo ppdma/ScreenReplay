@@ -61,6 +61,10 @@ public:
     void Panel(float x, float y, float w, float h, uint32_t fill = kPanel, uint32_t border = kBorder, float radius = 10.0f);
     void Progress(float x, float y, float w, float h, float fraction, uint32_t fill, uint32_t bg = kTrack);
     void Dot(float cx, float cy, float r, uint32_t color);
+    void FillEllipse(float cx, float cy, float rx, float ry, uint32_t color);
+    void StrokeEllipse(float cx, float cy, float rx, float ry, uint32_t color, float thickness = 1.5f);
+    void Line(float x1, float y1, float x2, float y2, uint32_t color, float thickness = 1.5f);
+    void FillTriangle(float x1, float y1, float x2, float y2, float x3, float y3, uint32_t color);
     void PushClip(float x, float y, float w, float h);
     void PopClip();
     bool Hover(float x, float y, float w, float h) const;

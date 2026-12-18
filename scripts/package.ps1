@@ -1,9 +1,9 @@
-# Builds the portable package (zip) and the NSIS installer (if makensis is available).
+﻿# Builds the portable package (zip) and the NSIS installer (if makensis is available).
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\package.ps1 [-Config release] [-Version 0.1.0] [-NsisDir <dir>]
 param(
     [ValidateSet("debug", "release")]
     [string]$Config = "release",
-    [string]$Version = "0.2.1",
+    [string]$Version = "0.3.0",
     [string]$NsisDir = "",
     [switch]$SkipBuild,
     [switch]$SkipInstaller
@@ -52,7 +52,7 @@ if (-not $SkipInstaller) {
     } else {
         Push-Location (Join-Path $root "installer")
         try {
-            & $makensis "/DAPP_VERSION=$Version" "/DOUT_DIR=$dist" "ScreenReplay.nsi"
+            & $makensis "/INPUTCHARSET" "UTF8" "/DAPP_VERSION=$Version" "/DOUT_DIR=$dist" "ScreenReplay.nsi"
             if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
         } finally {
             Pop-Location

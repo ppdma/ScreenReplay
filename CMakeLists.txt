@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(ScreenReplay VERSION 0.2.1 LANGUAGES CXX)
+project(ScreenReplay VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -68,7 +68,9 @@ set(SR_CORE_SOURCES
     src/triggers/EventTriggerEngine.cpp
     src/triggers/ProcessWatcher.cpp
     src/gallery/GalleryManager.cpp
+    src/editor/ClipEditor.cpp
     src/app/AppCore.cpp
+    src/app/UpdateChecker.cpp
 )
 
 # C++/WinRT headers for Windows Graphics Capture (window capture). Present in the Windows SDK.
@@ -102,7 +104,7 @@ set(SR_FFMPEG_LIBS
 )
 target_link_libraries(ScreenReplayCore PUBLIC
     d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 oleaut32 uuid shlwapi version
-    advapi32 user32 gdi32 shell32 pdh psapi mmdevapi
+    advapi32 user32 gdi32 shell32 pdh psapi mmdevapi winhttp bcrypt gdiplus
     ${SR_FFMPEG_LIBS}
 )
 
@@ -129,6 +131,7 @@ if(SR_BUILD_UI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/App.cpp")
         src/ui/App.cpp
         src/ui/Pages.cpp
         src/ui/Pages2.cpp
+        src/ui/PagesEditor.cpp
         src/ui/Ui.cpp
         src/ui/TrayManager.cpp
         res/ScreenReplay.rc
@@ -149,6 +152,7 @@ if(SR_BUILD_TESTS)
         tests/test_hotkeys.cpp
         tests/test_media.cpp
         tests/test_app.cpp
+        tests/test_editor.cpp
     )
     target_link_libraries(sr_tests PRIVATE ScreenReplayCore)
     sr_copy_runtime_dlls(sr_tests)

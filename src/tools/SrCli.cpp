@@ -6,6 +6,8 @@
 #include "audio/AudioEngine.h"
 #include "hardware/HardwareDetector.h"
 #include "media/MediaRemuxer.h"
+#include "app/UpdateChecker.h"
+#include "editor/ClipEditor.h"
 #include "recording/RecordingManager.h"
 #include "recording/RecordingSession.h"
 #include "storage/Screenshot.h"
@@ -478,6 +480,92 @@ int CmdProbe(const Args& a, int argc, char** argv, int argStart) {
     return FinalizeFile(Utf8ToWide(argv[argStart])).exitCode;
 }
 
+int CmdEdit(const Args& a, int argc, char** argv, int argStart) {
+    if (argStart + 1 >= argc) {
+        PrintUtf8("edit: usage: sr_cli edit <input> <output> [--start S] [--end S] [--project FILE] [--demo] [--codec h264|hevc] [--bitrate Mbps]\n");
+        return 2;
+    }
+    ClipExportRequest req;
+    req.inputPath = Utf8ToWide(argv[argStart]);
+    req.outputPath = Utf8ToWide(argv[argStart + 1]);
+    ClipEditProject proj;
+    bool haveProject = false;
+    if (a.Has("project")) {
+        std::wstring perr;
+        if (!LoadClipProject(Utf8ToWide(a.Get("project")), proj, &perr)) {
+            PrintUtf8("RESULT=FAIL\nERROR=load project: " + WideToUtf8(perr) + "\n");
+            return 1;
+        }
+        haveProject = true;
+    }
+    if (a.Has("start")) proj.trimStartSec = std::atof(a.Get("start").c_str());
+    if (a.Has("end")) proj.trimEndSec = std::atof(a.Get("end").c_str());
+    if (a.Has("demo") && a.Get("demo") != "0") {
+        if (!haveProject) {
+            ClipAnnotation t;
+            t.type = AnnotationType::Text; t.startSec = 0.2; t.endSec = 0.0; t.x1 = 0.05; t.y1 = 0.06; t.text = "Ключевой момент"; t.color = 0xFFD54F; t.size = 42;
+            proj.annotations.push_back(t);
+            ClipAnnotation r;
+            r.type = AnnotationType::Rect; r.startSec = 0.2; r.endSec = 0.0; r.x1 = 0.35; r.y1 = 0.35; r.x2 = 0.62; r.y2 = 0.66; r.color = 0x22C55E; r.size = 36;
+            proj.annotations.push_back(r);
+            ClipAnnotation o;
+            o.type = AnnotationType::Ellipse; o.startSec = 0.2; o.endSec = 0.0; o.x1 = 0.64; o.y1 = 0.2; o.x2 = 0.82; o.y2 = 0.42; o.color = 0x3B82F6; o.size = 36;
+            proj.annotations.push_back(o);
+            ClipAnnotation ar;
+            ar.type = AnnotationType::Arrow; ar.startSec = 0.2; ar.endSec = 0.0; ar.x1 = 0.85; ar.y1 = 0.7; ar.x2 = 0.63; ar.y2 = 0.58; ar.color = 0xEF4444; ar.size = 40;
+            proj.annotations.push_back(ar);
+            ClipAnnotation m;
+            m.type = AnnotationType::Marker; m.startSec = 0.2; m.endSec = 0.0; m.x1 = 0.2; m.y1 = 0.75; m.text = "1"; m.color = 0xF59E0B; m.size = 44;
+            proj.annotations.push_back(m);
+        }
+    }
+    req.project = proj;
+    if (a.Has("codec")) VideoCodecFromString(ToLowerAscii(a.Get("codec")), req.codec);
+    if (a.Has("bitrate")) req.bitrateMbps = std::atoi(a.Get("bitrate").c_str());
+    if (a.Has("preset")) req.preset = a.Get("preset");
+    if (a.Has("fps")) req.fpsOverride = std::atoi(a.Get("fps").c_str());
+    ClipExportProgress prog;
+    std::wstring err;
+    const bool ok = ExportClip(req, prog, &err);
+    if (ok) {
+        PrintUtf8("RESULT=OK\nOUTPUT=" + WideToUtf8(req.outputPath) + "\n");
+        return 0;
+    }
+    PrintUtf8("RESULT=FAIL\nERROR=" + WideToUtf8(err) + "\n");
+    return 1;
+}
+
+int CmdUpdateCheck(const Args& a) {
+    UpdateChecker uc;
+    const std::string current = a.Has("current") ? a.Get("current") : std::string(SR_VERSION);
+    const std::wstring dir = Utf8ToWide(a.Has("out") ? a.Get("out") : std::string("update_test"));
+    std::mutex mu;
+    UpdateStatus last;
+    uc.Configure(current, dir, [&](const UpdateStatus& st) {
+        std::lock_guard<std::mutex> lk(mu);
+        last = st;
+    });
+    uc.CheckNow(a.Has("portable") && a.Get("portable") != "0");
+    for (int i = 0; i < 600; ++i) {
+        Sleep(200);
+        UpdateStatus st;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            st = last;
+        }
+        if (st.phase != UpdatePhase::Checking && st.phase != UpdatePhase::Downloading && st.phase != UpdatePhase::Idle) break;
+        if (st.phase == UpdatePhase::Downloading && i % 10 == 0) PrintUtf8("progress=" + std::to_string(st.progress) + "\n");
+    }
+    uc.Shutdown();
+    std::lock_guard<std::mutex> lk(mu);
+    PrintUtf8("RESULT=" + std::to_string(last.phase == UpdatePhase::UpToDate || last.phase == UpdatePhase::ReadyToInstall ? 1 : 0) + "\n");
+    PrintUtf8("VERSION=" + last.info.version + "\n");
+    PrintUtf8("ASSET=" + WideToUtf8(last.info.assetName) + "\n");
+    PrintUtf8("PATH=" + WideToUtf8(last.downloadedPath) + "\n");
+    PrintUtf8("MESSAGE=" + WideToUtf8(last.message) + "\n");
+    return (last.phase == UpdatePhase::UpToDate || last.phase == UpdatePhase::ReadyToInstall) ? 0 : 1;
+}
+
 void PrintUsage() {
     PrintUtf8(
         "ScreenReplay CLI " SR_VERSION "\n"
@@ -488,7 +576,9 @@ void PrintUsage() {
         "                 [--sys 0|1] [--mic 0|1] [--app exe] [--split MIN] [--replay-sec N] [--save-replay-at S]\n"
         "                 [--save-window N] [--multi-save N] [--storage auto|ram|disk] [--save-dir DIR] [--no-organize]\n"
         "  sr_cli replay [--warmup S] [--window S] [--duration S] [--storage auto|ram|disk]\n"
-        "  sr_cli probe <file>\n");
+        "  sr_cli probe <file>\n"
+        "  sr_cli edit <input> <output> [--start S] [--end S] [--project FILE] [--demo] [--codec h264|hevc] [--bitrate Mbps]\n"
+        "  sr_cli update-check [--portable 0|1] [--current X.Y.Z] [--out DIR]\n");
 }
 
 }  // namespace
@@ -521,6 +611,8 @@ int wmain(int argc, wchar_t** wargv) {
     else if (cmd == "recover") rc = CmdRecover(a);
     else if (cmd == "idle") rc = CmdIdle(a);
     else if (cmd == "windows") rc = CmdWindows();
+    else if (cmd == "edit") rc = CmdEdit(a, n, argv.data(), 2);
+    else if (cmd == "update-check") rc = CmdUpdateCheck(a);
     else {
         PrintUsage();
         rc = 1;

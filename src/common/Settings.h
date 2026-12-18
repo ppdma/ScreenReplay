@@ -109,6 +109,7 @@ struct GeneralSettings {
     bool startMinimized = false;
     bool closeToTray = true;
     bool startReplayOnLaunch = false;
+    bool autoUpdate = true;                 // check GitHub Releases once a day and pre-download updates in the background
     std::string uiLanguage = "ru";
 };
 

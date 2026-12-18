@@ -220,7 +220,8 @@ void App::DrawHome(float x, float y, float w) {
         Tile(x + 20 + (tw + tg) * 0, ty0, tw, th, L"Загрузка CPU (система)", cpuVal, FormatStrW(L"Процесс: %.1f%%", perf_.cpuProcessPercent));
         Tile(x + 20 + (tw + tg) * 1, ty0, tw, th, L"Память процесса", FormatStrW(L"%.0f МБ", perf_.processRamMB), FormatStrW(L"RAM занято: %.1f ГБ из %.0f ГБ", perf_.ramUsedMB / 1024.0, perf_.ramTotalMB / 1024.0));
         Tile(x + 20 + (tw + tg) * 2, ty0, tw, th, L"Видеокодировщик (GPU)", gpuVal, L"NVENC VideoEncode");
-        Tile(x + 20 + (tw + tg) * 3, ty0, tw, th, L"Кодирование", fpsVal, brVal);
+        Tile(x + 20 + (tw + tg) * 3, ty0, tw, th, L"Кодирование", fpsVal,
+             FormatStrW(L"%s · QP %d%s", brVal.c_str(), state_.avgQp, state_.adaptiveLevel > 0 ? FormatStrW(L" · адапт. %s", Utf8ToWide(state_.activePreset).c_str()).c_str() : L""));
         Tile(x + 20 + (tw + tg) * 0, ty0 + th + tg, tw, th, L"Пропущенные кадры", dropVal, L"за текущий сеанс");
         Tile(x + 20 + (tw + tg) * 1, ty0 + th + tg, tw, th, L"Буфер повтора", bufVal, state_.replayEnabled ? (modeName + L" · " + std::to_wstring(state_.replayPackets) + L" пакетов") : L"мгновенные повторы выключены");
         Tile(x + 20 + (tw + tg) * 2, ty0 + th + tg, tw, th, L"Свободно на диске", diskFree, FormatStrW(L"%.1f%% тома", perf_.diskFreePercent));

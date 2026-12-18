@@ -3,6 +3,7 @@
 // marshalled by the UI.
 #pragma once
 
+#include "app/UpdateChecker.h"
 #include "audio/AudioEngine.h"
 #include "common/Settings.h"
 #include "gallery/GalleryManager.h"
@@ -57,6 +58,7 @@ public:
     EventTriggerEngine& Triggers();
     PerformanceMonitor& PerfMon();
     GalleryManager& Gallery();
+    UpdateChecker& Updates();
 
     const HardwareInfo& Hardware();
     const std::vector<DisplayInfo>& Displays();

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "app/AppCore.h"
+#include "editor/ClipEditor.h"
 #include "ui/TrayManager.h"
 #include "ui/Ui.h"
 
@@ -10,9 +11,12 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace sr::ui {
@@ -24,6 +28,7 @@ enum class Page {
     Triggers,
     AutoStart,
     Gallery,
+    Editor,
     Video,
     Audio,
     Hotkeys,
@@ -33,10 +38,23 @@ enum class Page {
     Count
 };
 
+inline constexpr UINT WM_APP_EXIT = WM_APP + 5;
+
 struct NotifyPayload {
     std::wstring title;
     std::wstring message;
     bool isError = false;
+};
+
+// Background clip export state shared between the worker thread and the UI.
+struct ClipExportJob {
+    ClipExportProgress progress;
+    std::mutex mu;
+    bool finished = false;
+    bool ok = false;
+    std::wstring message;
+    std::wstring outputPath;
+    std::thread thread;
 };
 
 class App {
@@ -67,6 +85,7 @@ private:
     void DrawTriggersPage(float x, float y, float w);
     void DrawAutoStartPage(float x, float y, float w);
     void DrawGalleryPage(float x, float y, float w);
+    void DrawEditorPage(float x, float y, float w);
     void DrawVideoPage(float x, float y, float w);
     void DrawAudioPage(float x, float y, float w);
     void DrawHotkeysPage(float x, float y, float w);
@@ -93,6 +112,11 @@ private:
     void HandleTrayCommand(UINT cmd);
     void HandleHotkeyCapture(WPARAM vk);
     void RefreshGallery();
+    void OpenEditor(const std::wstring& videoPath);
+    void SaveEditorProject();
+    void EnsureEditorFrame();
+    void StartEditorExport();
+    void PollEditorExport();
     void SetStatus(const std::wstring& msg, bool isError);
     void SyncTextBuffersFromSettings();
     void CommitTextBuffers();
@@ -163,6 +187,39 @@ private:
     std::wstring galleryTrimStart_ = L"0";
     std::wstring galleryTrimEnd_;
     std::wstring galleryRenameForPath_;
+
+    // Clip editor state.
+    std::wstring editorSourcePath_;
+    std::wstring editorSourceName_;
+    ClipEditProject editorProject_;
+    double editorDurationSec_ = 0.0;
+    int editorWidth_ = 0;
+    int editorHeight_ = 0;
+    int editorFps_ = 60;
+    double editorPlayheadSec_ = 0.0;
+    int editorSelected_ = -1;
+    int editorTool_ = -1;             // -1 = select/move, otherwise AnnotationType
+    uint32_t editorDefaultColor_ = 0xE53935;
+    int editorDragMode_ = 0;          // 0 none, 1 create shape, 2 move annotation, 3 scrub timeline
+    int editorDragIndex_ = -1;
+    double editorDragStartNx_ = 0.0, editorDragStartNy_ = 0.0;
+    double editorDragOrigX1_ = 0.0, editorDragOrigY1_ = 0.0, editorDragOrigX2_ = 0.0, editorDragOrigY2_ = 0.0;
+    D2D1_RECT_F editorPreviewRect_ = D2D1::RectF(0, 0, 960, 540);
+    std::wstring editorFrameBmpPath_;
+    std::wstring editorFrameBmpSource_;
+    double editorFrameBmpTime_ = -1.0;
+    uint64_t editorFrameSerial_ = 0;
+    std::wstring editorTextValue_;
+    std::wstring editorStartText_;
+    std::wstring editorEndText_;
+    std::wstring editorTrimStartText_;
+    std::wstring editorTrimEndText_;
+    int editorFieldsLoadedFor_ = -2;
+    std::wstring editorFieldsSource_;
+    bool editorProjectDirty_ = false;
+    std::shared_ptr<ClipExportJob> editorJob_;
+    bool editorExportHandled_ = true;
+    bool editorExportWasCancelled_ = false;
 };
 
 }  // namespace sr::ui

@@ -227,8 +227,7 @@ void App::DrawAutoStartPage(float x, float y, float w) {
 // Gallery
 
 void App::DrawGalleryPage(float x, float y, float w) {
-    PageHeader(x, y, w, L"Галерея записей", L"Сохранённые записи: просмотр, обрезка без перекодирования, переименование и удаление");
-    const float inner = w - 40.0f;
+    PageHeader(x, y, w, L"Галерея записей", L"Сохранённые записи: просмотр, редактор клипа (обрезка и аннотации), быстрая обрезка, переименование и удаление");
     bool rescan = false;
 
     // Toolbar.
@@ -252,7 +251,7 @@ void App::DrawGalleryPage(float x, float y, float w) {
     const float gap = 16.0f;
     const float listW = (w - gap) * 0.52f;
     const float detW = w - listW - gap;
-    const float listH = 452.0f;
+    const float listH = 640.0f;
     const float rowH = 76.0f;
     const float detX = x + listW + gap;
 
@@ -341,6 +340,16 @@ void App::DrawGalleryPage(float x, float y, float w) {
             }
         }
         if (!deleted) {
+            dy += 46;
+            if (ui_->Button(7409, ix, dy, iw, 34, L"Редактировать клип (точная обрезка и аннотации)", ButtonStyle::Primary)) {
+                if (uiState_.activeEdit != -1) {
+                    uiState_.activeEdit = -1;
+                    uiState_.editTarget = nullptr;
+                }
+                OpenEditor(it.path);
+                SetPage(Page::Editor);
+                return;
+            }
             dy += 48;
             ui_->Edit(3100, ix, dy, iw - 150, L"Новое имя файла (без расширения)", galleryRename_, L"имя");
             if (ui_->Button(7413, ix + iw - 140, dy + 20, 140, 32, L"Переименовать", ButtonStyle::Secondary)) {
@@ -492,7 +501,10 @@ void App::DrawPerformancePage(float x, float y, float w) {
              state_.replayEnabled ? (modeName + L" · " + FormatDurationHms(state_.replaySpanUs / 1000)) : L"");
         Tile(x + 20 + (tw + tg) * 2, ty0 + th + tg, tw, th, L"Свободно на диске", FormatStrW(L"%.1f ГБ", perf_.diskFreeBytes / 1073741824.0),
              FormatStrW(L"%.1f%% тома", perf_.diskFreePercent));
-        Tile(x + 20 + (tw + tg) * 3, ty0 + th + tg, tw, th, L"Размер очереди записи", state_.recording ? L"активна" : L"нет записи", L"лимит: " + std::to_wstring(s_.performance.maxQueuePackets) + L" пакетов");
+        Tile(x + 20 + (tw + tg) * 3, ty0 + th + tg, tw, th, L"Пресет NVENC · средний QP",
+             state_.activePreset.empty() ? std::wstring(Utf8ToWide(s_.video.encoderPreset)) : Utf8ToWide(state_.activePreset),
+             (state_.adaptiveLevel > 0 ? FormatStrW(L"адаптивно ускорен (+%d) · QP %d", state_.adaptiveLevel, state_.avgQp)
+                                       : FormatStrW(L"QP %d · очередь %d", state_.avgQp, s_.performance.maxQueuePackets)));
         y += ph + 16.0f;
     }
 
@@ -512,7 +524,8 @@ void App::DrawPerformancePage(float x, float y, float w) {
         const float ph = 170.0f;
         ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
         ui_->Text(x + 20, y + 12, inner, 20, L"Настройки производительности", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
-        if (ui_->Toggle(60, x + 20, y + 38, inner - 320, L"Автоматически снижать нагрузку при перегрузке системы", L"Адаптивный режим: при нехватке ресурсов приоритет отдаётся игре, пропуски кадров не приводят к зависанию", s_.performance.adaptive)) {
+        if (ui_->Toggle(60, x + 20, y + 38, inner - 320, L"Автоматически снижать нагрузку при перегрузке системы",
+                        L"Адаптивный режим: если за 5 с пропущено ≥ 3 % кадров (минимум 3), пресет NVENC временно ускоряется на шаг (например, P4 → P3), до трёх шагов; после 30 с без пропусков восстанавливается. Запись и повторы не прерываются", s_.performance.adaptive)) {
             s_.performance.adaptive = !s_.performance.adaptive;
             changed = true;
         }
@@ -581,6 +594,74 @@ void App::DrawSettingsPage(float x, float y, float w) {
     }
 
     {
+        const float ph = 206.0f;
+        ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
+        const UpdateStatus ust = core_.Updates().Status();
+        const bool portable = FileExists(JoinPath(ExeDir(), L"portable.flag"));
+        const bool busy = ust.phase == UpdatePhase::Checking || ust.phase == UpdatePhase::Downloading;
+        ui_->Text(x + 20, y + 12, inner - 300, 20, L"Обновления", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
+        ui_->Text(x + w - 320, y + 12, 300, 20, L"Текущая версия: " SR_VERSION_W, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted,
+                  DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if (ui_->Toggle(74, x + 20, y + 38, inner, L"Проверять обновления автоматически",
+                        L"Раз в сутки проверять GitHub Releases и заранее скачивать обновление (SHA-256 проверяется, установка — по кнопке)", s_.general.autoUpdate)) {
+            s_.general.autoUpdate = !s_.general.autoUpdate;
+            changed = true;
+        }
+        std::wstring status = ust.message;
+        if (status.empty()) {
+            status = s_.general.autoUpdate ? L"Автопроверка включена: первая проверка примерно через 15 секунд после запуска, затем раз в 24 часа."
+                                           : L"Автопроверка выключена. Можно проверить обновления вручную.";
+        }
+        if (ust.phase == UpdatePhase::ReadyToInstall && !ust.info.notes.empty()) {
+            std::wstring notes = Utf8ToWide(ust.info.notes);
+            const size_t nl = notes.find(L'\n');
+            if (nl != std::wstring::npos) notes.resize(nl);
+            if (!notes.empty()) status += L" " + notes;
+        }
+        const uint32_t statusColor = ust.phase == UpdatePhase::Error ? kWarning : (ust.phase == UpdatePhase::UpToDate ? kSuccess : kTextSecondary);
+        ui_->Text(x + 20, y + 92, inner - 390, 56, status, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, statusColor, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        if (ust.phase == UpdatePhase::Downloading) {
+            ui_->Progress(x + 20, y + 156, 280, 8, static_cast<float>(std::clamp(ust.progress, 0.0, 1.0)), kAccent);
+        }
+        float bx = x + w - 380;
+        if (ui_->Button(7520, bx, y + 104, 172, 34, ust.phase == UpdatePhase::Checking ? L"Проверка…" : L"Проверить обновления", ButtonStyle::Secondary,
+                        !busy)) {
+            core_.Updates().CheckNow(portable);
+        }
+        bx += 180;
+        if (ust.phase == UpdatePhase::ReadyToInstall) {
+            if (!portable && !ust.portableAsset) {
+                if (ui_->Button(7521, bx, y + 104, 196, 34, L"Установить и перезапустить", ButtonStyle::Primary)) {
+                    std::wstring reason;
+                    if (core_.Updates().InstallAndRestart(&reason)) {
+                        if (hwnd_) PostMessageW(hwnd_, WM_APP_EXIT, 0, 0);
+                    } else {
+                        SetStatus(reason.empty() ? L"Не удалось запустить установщик обновления" : reason, true);
+                    }
+                }
+            } else {
+                if (ui_->Button(7521, bx, y + 104, 196, 34, L"Открыть папку с обновлением", ButtonStyle::Primary)) {
+                    if (!ust.downloadedPath.empty()) GalleryManager::RevealInExplorer(ust.downloadedPath);
+                }
+            }
+        } else if (ust.phase == UpdatePhase::Downloading) {
+            if (ui_->Button(7522, bx, y + 104, 196, 34, L"Отменить загрузку", ButtonStyle::Secondary)) core_.Updates().CancelDownload();
+        } else if (ust.phase == UpdatePhase::Available) {
+            if (ui_->Button(7521, bx, y + 104, 196, 34, L"Скачать обновление", ButtonStyle::Primary)) core_.Updates().DownloadAsync(portable);
+        } else if (ust.phase == UpdatePhase::Error && !ust.info.assetUrl.empty()) {
+            if (ui_->Button(7521, bx, y + 104, 196, 34, L"Повторить загрузку", ButtonStyle::Secondary)) core_.Updates().DownloadAsync(portable);
+        }
+        if (ust.phase == UpdatePhase::ReadyToInstall && portable) {
+            ui_->Text(x + 20, y + 176, inner, 20, L"Портативная версия: распакуйте скачанный архив и замените файлы программы вручную.", 11.5f,
+                      DWRITE_FONT_WEIGHT_NORMAL, kTextMuted);
+        } else if (ust.phase == UpdatePhase::ReadyToInstall && !ust.portableAsset) {
+            ui_->Text(x + 20, y + 176, inner, 20, L"Установщик запустится после выхода ScreenReplay и перезапустит новую версию.", 11.5f,
+                      DWRITE_FONT_WEIGHT_NORMAL, kTextMuted);
+        }
+        y += ph + 16.0f;
+    }
+
+    {
         const float ph = 112.0f;
         ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
         ui_->Text(x + 20, y + 12, inner, 20, L"Сброс", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
@@ -616,10 +697,12 @@ void App::DrawAboutPage(float x, float y, float w) {
         const float ph = 262.0f;
         ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
         ui_->Text(x + 20, y + 16, inner, 26, L"ScreenReplay", 22.0f, DWRITE_FONT_WEIGHT_BOLD, kText);
-        ui_->Text(x + 20, y + 46, inner, 18, L"Версия 0.1.0 · MVP: запись экрана, звук, мгновенные повторы, горячие клавиши", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
+        ui_->Text(x + 20, y + 46, inner, 18, L"Версия " SR_VERSION_W L" · запись экрана, звук, мгновенные повторы, WGC, редактор клипов и автообновление", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
         ui_->Text(x + 20, y + 78, inner, 150,
-                  L"Автономная программа без регистрации, рекламы, телеметрии и облачных сервисов. Захват — DXGI Desktop Duplication, кодирование — NVIDIA NVENC (H.264 / H.265 / AV1 при поддержке GPU), "
+                  L"Автономная программа без регистрации, рекламы и телеметрии. Единственное сетевое обращение — необязательная проверка обновлений на GitHub Releases (отключается в настройках). "
+                  L"Захват — DXGI Desktop Duplication и Windows Graphics Capture, кодирование — NVIDIA NVENC (H.264 / H.265 / AV1 при поддержке GPU), "
                   L"конвертация и масштабирование кадров — D3D11 VideoProcessor на GPU, звук — WASAPI + AAC (FFmpeg), контейнеры — MP4 (fragmented во время записи) и MKV (FFmpeg libavformat). "
+                  L"Редактор клипов выполняет точную обрезку, наносит текст, стрелки, фигуры и метки с экспортом через NVENC. "
                   L"Интерфейс — нативный Win32 + Direct2D, без браузерных компонентов.\n"
                   L"Буфер мгновенного повтора хранит уже закодированные пакеты в RAM или временных файлах на SSD и сохраняет клип без повторного кодирования, начиная с ближайшего ключевого кадра. "
                   L"Автоматические повторы работают через таймер, порог громкости, внешнее событие Win32, журнал игры и пользовательские горячие клавиши — без внедрения DLL и обхода античитов.",

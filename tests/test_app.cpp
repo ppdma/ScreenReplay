@@ -1,6 +1,7 @@
 #include "test_framework.h"
 
 #include "app/AppCore.h"
+#include "app/UpdateChecker.h"
 #include "common/Common.h"
 #include "common/Logger.h"
 #include "gallery/GalleryManager.h"
@@ -633,4 +634,70 @@ TEST_CASE(appcore_autostart_rule_enables_and_disables_replay) {
     core.SetReplayEnabled(false);
     core.Shutdown();
     CleanDir(dir);
+}
+
+TEST_CASE(adaptive_preset_selection) {
+    CHECK_EQ(AdaptivePresetName("P4", 0), std::string("P4"));
+    CHECK_EQ(AdaptivePresetName("P4", 1), std::string("P3"));
+    CHECK_EQ(AdaptivePresetName("P4", 2), std::string("P2"));
+    CHECK_EQ(AdaptivePresetName("P4", 3), std::string("P1"));
+    CHECK_EQ(AdaptivePresetName("P4", 9), std::string("P1"));  // never faster than P1
+    CHECK_EQ(AdaptivePresetName("P1", 2), std::string("P1"));
+    CHECK_EQ(AdaptivePresetName("P7", 2), std::string("P5"));
+    CHECK_EQ(AdaptivePresetName("P2", 1), std::string("P1"));
+    CHECK_EQ(AdaptivePresetName("garbage", 1), std::string("P3"));  // unknown base -> P4 default
+    CHECK_EQ(AdaptivePresetName("P5", -3), std::string("P5"));      // negative steps are ignored
+}
+
+TEST_CASE(update_checker_version_compare) {
+    CHECK_EQ(UpdateChecker::CompareVersions("0.3.0", "0.2.1"), 1);
+    CHECK_EQ(UpdateChecker::CompareVersions("v0.3.0", "0.3.0"), 0);
+    CHECK_EQ(UpdateChecker::CompareVersions("0.2.1", "0.3.0"), -1);
+    CHECK_EQ(UpdateChecker::CompareVersions("0.10.0", "0.9.9"), 1);
+    CHECK_EQ(UpdateChecker::CompareVersions("1.0", "1.0.0"), 0);
+    CHECK_EQ(UpdateChecker::CompareVersions("0.3.1", "0.3.0"), 1);
+    CHECK_EQ(UpdateChecker::CompareVersions("0.3.0-beta", "0.3.0"), 0);  // numeric components only
+    CHECK_EQ(UpdateChecker::CompareVersions("bad", "bad"), 0);
+}
+
+TEST_CASE(update_checker_parse_github_release) {
+    const std::string json = R"({
+      "tag_name": "v0.3.0",
+      "body": "Clip editor and auto-update",
+      "html_url": "https://github.com/ppdma/ScreenReplay/releases/tag/v0.3.0",
+      "assets": [
+        {"name": "ScreenReplay-0.3.0-setup.exe", "browser_download_url": "https://example.invalid/ScreenReplay-0.3.0-setup.exe", "size": 57000000, "digest": "sha256:ABCDEF0123"},
+        {"name": "ScreenReplay-0.3.0-portable-win64.zip", "browser_download_url": "https://example.invalid/ScreenReplay-0.3.0-portable-win64.zip", "size": 80000000}
+      ]
+    })";
+    UpdateInfo info;
+    std::string err;
+    CHECK(UpdateChecker::ParseLatestRelease(json, "0.2.1", false, info, &err));
+    CHECK(info.available);
+    CHECK_EQ(info.version, std::string("0.3.0"));
+    CHECK_EQ(info.notes, std::string("Clip editor and auto-update"));
+    CHECK_EQ(info.assetName, std::wstring(L"ScreenReplay-0.3.0-setup.exe"));  // installed copy prefers the installer
+    CHECK_EQ(info.assetSize, static_cast<int64_t>(57000000));
+    CHECK_EQ(info.assetSha256, std::string("abcdef0123"));
+    CHECK_EQ(info.htmlUrl, std::wstring(L"https://github.com/ppdma/ScreenReplay/releases/tag/v0.3.0"));
+
+    UpdateInfo portable;
+    CHECK(UpdateChecker::ParseLatestRelease(json, "0.2.1", true, portable, &err));
+    CHECK(portable.available);
+    CHECK_EQ(portable.assetName, std::wstring(L"ScreenReplay-0.3.0-portable-win64.zip"));
+    CHECK(portable.assetSha256.empty());
+
+    UpdateInfo same;
+    CHECK(UpdateChecker::ParseLatestRelease(json, "0.3.0", false, same, &err));
+    CHECK(!same.available);
+    CHECK_EQ(same.version, std::string("0.3.0"));
+
+    UpdateInfo older;
+    CHECK(UpdateChecker::ParseLatestRelease(json, "0.4.0", false, older, &err));
+    CHECK(!older.available);
+
+    UpdateInfo bad;
+    CHECK(!UpdateChecker::ParseLatestRelease("not json", "0.2.1", false, bad, &err));
+    CHECK(!err.empty());
+    CHECK(!UpdateChecker::ParseLatestRelease("{\"assets\":[]}", "0.2.1", false, bad, &err));
 }

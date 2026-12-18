@@ -24,12 +24,18 @@ constexpr UINT_PTR kTimerPerf = 1;
 constexpr const wchar_t* kWindowClass = L"ScreenReplayMainWindow";
 
 const wchar_t* const kPageNames[] = {L"Главная",       L"Запись экрана",       L"Мгновенные повторы", L"Автоматические повторы",
-                                     L"Автозапуск приложений", L"Галерея записей", L"Видео",          L"Аудио",
+                                     L"Автозапуск приложений", L"Галерея записей", L"Редактор клипа", L"Видео",          L"Аудио",
                                      L"Горячие клавиши", L"Производительность", L"Настройки",      L"О программе"};
 }  // namespace
 
 App::App() = default;
-App::~App() = default;
+App::~App() {
+    if (editorJob_) {
+        editorJob_->progress.cancel.store(true);
+        if (editorJob_->thread.joinable()) editorJob_->thread.join();
+        editorJob_.reset();
+    }
+}
 
 LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     App* app = nullptr;
@@ -284,6 +290,7 @@ void App::Draw() {
         }
     }
 
+    PollEditorExport();
     DrawSidebar();
 
     const float left = kSidebarWidth;
@@ -308,6 +315,7 @@ void App::Draw() {
         case Page::Triggers: DrawTriggersPage(cx, top, cw); break;
         case Page::AutoStart: DrawAutoStartPage(cx, top, cw); break;
         case Page::Gallery: DrawGalleryPage(cx, top, cw); break;
+        case Page::Editor: DrawEditorPage(cx, top, cw); break;
         case Page::Video: DrawVideoPage(cx, top, cw); break;
         case Page::Audio: DrawAudioPage(cx, top, cw); break;
         case Page::Hotkeys: DrawHotkeysPage(cx, top, cw); break;
@@ -325,7 +333,7 @@ void App::Draw() {
 
     DrawStatusBar();
     ui_->EndFrame();
-    if (ui_->TakeEditCommitted()) {
+    if (ui_->TakeEditCommitted() && page_ != Page::Editor) {
         CommitTextBuffers();
         ApplyCurrentSettings();
     }
@@ -551,7 +559,7 @@ LRESULT App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_MOUSELEAVE:
             mouseTracking_ = false;
-            input_.mx = input_.my = -1.0f;
+            if (!input_.down) input_.mx = input_.my = -1.0f;  // keep the drag position while the button is held
             RequestRedraw();
             return 0;
         case WM_LBUTTONDOWN:
@@ -612,6 +620,7 @@ LRESULT App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == kTimerPerf) {
                 state_ = core_.State();
                 perf_ = core_.SamplePerf();
+                PollEditorExport();
                 UpdateTray();
                 RequestRedraw();
             }
@@ -633,6 +642,9 @@ LRESULT App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_APP_REDRAW:
             RequestRedraw();
+            return 0;
+        case WM_APP_EXIT:
+            ExitApp();
             return 0;
         case TrayManager::kMsgTray: {
             const UINT ev = LOWORD(lParam);

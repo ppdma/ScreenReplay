@@ -32,8 +32,13 @@ struct VideoPipelineConfig {
     std::string preset = "P4";
     bool lookahead = false;
     bool gpuScaling = true;
+    bool adaptive = false;  // automatically use a faster NVENC preset while frames are being dropped
     AudioEngineConfig audio;
 };
+
+// Returns the NVENC preset name for the given base preset moved `fasterSteps` steps towards P1
+// (P1 = fastest, P7 = best quality).
+std::string AdaptivePresetName(const std::string& basePreset, int fasterSteps);
 
 struct PipelineStats {
     bool running = false;
@@ -47,6 +52,9 @@ struct PipelineStats {
     int srcHeight = 0;
     int encWidth = 0;
     int encHeight = 0;
+    int avgQp = 0;              // last reported NVENC frame average QP
+    int adaptiveLevel = 0;      // 0 = base preset, >0 = accelerated this many steps
+    std::string activePreset;   // preset actually used by the running encoder chain
     std::wstring lastError;
     AudioEngine::Stats audio;
 };
