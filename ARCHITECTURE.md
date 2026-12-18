@@ -1,6 +1,6 @@
 # ScreenReplay — Архитектура
 
-Версия 0.1.0. Ядро записи не зависит от интерфейса: `AppCore` собирает движки и предоставляет потокобезопасный фасад, UI (Win32 + Direct2D) и CLI (`sr_cli`) используют один и тот же `ScreenReplayCore`.
+Версия 0.2.0. Ядро записи не зависит от интерфейса: `AppCore` собирает движки и предоставляет потокобезопасный фасад, UI (Win32 + Direct2D) и CLI (`sr_cli`) используют один и тот же `ScreenReplayCore`.
 
 ## 1. Общая схема
 
@@ -38,7 +38,7 @@
 |---|---|---|
 | common | `src/common/*` | время (QPC), строки UTF‑8/UTF‑16, пути, JSON, асинхронный логгер, `Settings`/`SettingsManager` (JSON, валидация, атомарная запись, профили) |
 | HardwareDetector | `src/hardware/*` | перечисление мониторов/адаптеров DXGI, CPU/RAM, кэшированная проверка NVENC (кодеки, версия API) |
-| CaptureEngine | `src/capture/*` | D3D11-устройство на адаптере монитора, `IDXGIOutputDuplication`, захват кадра в GPU-текстуру, состояние курсора, GPU-отрисовка курсора (HLSL VS/PS 5.0, blend state), восстановление (ACCESS_LOST / DEVICE_REMOVED / смена режима) |
+| CaptureEngine | `src/capture/*` | Режим монитора: D3D11-устройство на адаптере монитора, `IDXGIOutputDuplication`, захват кадра в GPU-текстуру, состояние курсора, GPU-отрисовка курсора (HLSL VS/PS 5.0, blend state). Режим окна: Windows Graphics Capture (C++/WinRT, `IGraphicsCaptureItemInterop::CreateForWindow`, `Direct3D11CaptureFramePool::CreateFreeThreaded`, событие `FrameArrived` → последний `Direct3D11CaptureFrame` под мьютексом, копирование в `cleanTex` на потоке захвата; курсор/рамка — ОС). Восстановление: ACCESS_LOST / DEVICE_REMOVED / смена режима / закрытие или пересоздание окна |
 | GpuConverter | `src/encoder/GpuConverter.*` | `ID3D11VideoProcessor`: BGRA (или 10‑бит RGB) → NV12 (BT.709 limited) + масштабирование, пул из 4 NV12-текстур, кэш input view |
 | NvEncoder | `src/encoder/NvEncoder.*` | динамическая загрузка `nvEncodeAPI64.dll` (API 12.0), выбор кодека по фактическим GUID, пресет через `nvEncGetEncodePresetConfigEx`, RC (CBR/VBR/CQP), GOP, повтор SPS/PPS, регистрация D3D11-текстур (`nvEncRegisterResource`) один раз, кодирование без ожидания (`nvEncLockBitstream` блокирует поток) |
 | VideoPipeline | `src/recording/VideoPipeline.*` | один поток: инициализация цепочки, ожидание первого кадра, CFR-пейсинг (дедлайн-цикл, `AcquireNextFrame` с таймаутом до дедлайна), дубликаты кадров, пропуск при отставании, восстановление цепочки, статистика (FPS, битрейт, пропуски), извлечение extradata из ключевых кадров |
@@ -57,7 +57,7 @@
 | Screenshot | `src/storage/Screenshot.*` | BitBlt основного монитора → PNG через WIC |
 | GalleryManager | `src/gallery/*` | список записей с JSON-кэшем метаданных, сортировки, миниатюры по запросу, обрезка, переименование, удаление, открытие в проводнике/плеере |
 | AppCore | `src/app/AppCore.*` | инициализация (лог, настройки, железо, восстановление), регистрация/валидация хоткеев с откатом, действия, нотификации, связь триггеров с сохранением повторов, автомат автозапуска по правилам процессов (owned/suppressed) |
-| UI | `src/ui/*` | окно, Direct2D-рендер, immediate-mode виджеты (`Ui`), 12 страниц, трей, автозапуск, единый экземпляр, DPI-awareness, скрытие окна в трей с остановкой таймера |
+| UI | `src/ui/*` | окно, Direct2D-рендер, immediate-mode виджеты (`Ui`), 12 страниц (включая «Автозапуск приложений» и режим захвата окна на странице «Запись экрана»), трей, автозапуск, единый экземпляр, DPI-awareness, скрытие окна в трей с остановкой таймера |
 | CLI | `src/tools/SrCli.cpp` | `info`, `record`, `replay`, `probe`, `screenshot`, `recover`, `idle` для тестов и диагностики |
 
 ## 3. Потоки и синхронизация
@@ -113,6 +113,10 @@
 `AppAutoRule{process, enableReplay, startRecording, enabled}` хранятся в `settings.autoRules`. `ProcessWatcher` нормализует имя процесса (`game` → `game.exe`, нижний регистр, без пути), оставляет первое включённое правило на процесс и держит waitable timer с периодом 2 с только пока набор правил не пуст (без правил поток ждёт события и не потребляет CPU). На каждом тике снимается список процессов (Toolhelp32) и вычисляется разница с предыдущим активным набором: `started`/`ended` для процесса правила. При `ApplyRules` процессы, выпавшие из правил, сразу получают `ended`.
 
 `AppCore` ведёт автомат владения: `autoReplayRules` (активные процессы), `autoReplayOwned` (буфер включён автоматикой и пользователь его не трогал), `autoReplaySuppressed` (пользователь выключил буфер вручную во время игры). Старт процесса: при `!suppressed && !owned && !IsReplayEnabled()` → `ApplyReplayEnabled(true, process)` и `owned = true`. Выход: когда набор активных процессов пуст — `ApplyReplayEnabled(false, process)`, только если `owned`; флаги сбрасываются. Публичный `SetReplayEnabled` (UI/хоткей/трей) выставляет приоритет пользователя: включение → `owned = false, suppressed = false`; выключение при активных правилах → `suppressed = true, owned = false`. Аналогично для записи (`autoRecordRules`, `autoRecordOwned`; ручные `StartRecording`/`StopRecording` снимают владение). Уведомления с префиксом «Автозапуск», событие состояния для UI. `ProcessWatcher::ActiveProcesses()` питает строку статуса на странице «Автозапуск приложений».
+
+### Захват окна (Windows Graphics Capture)
+
+`CaptureEngine::OpenWindow(hwnd, captureCursor)` устанавливает `windowMode=true`, создаёт D3D11-устройство на адаптере монитора, содержащего окно (`MonitorFromWindow` → `EnumerateDisplays`), и запускает WGC: элемент окна, `IDirect3DDevice` через `CreateDirect3D11DeviceFromDXGIDevice`, пул кадров `CreateFreeThreaded` (3 буфера, BGRA8), подписки `FrameArrived`/`Closed`, сессия с `IsCursorCaptureEnabled` и (при поддержке) `IsBorderRequired(false)`, `StartCapture()`. Обработчик `FrameArrived` не трогает D3D11-контекст: он лишь сохраняет последний кадр в `WgcState::pending` (заменяя предыдущий) и сигналит `event`. Поток пайплайна в `AcquireFrame` ждёт событие, забирает кадр, получает `ID3D11Texture2D` через `IDirect3DDxgiInterfaceAccess`, копирует в `cleanTex` и при изменении размера/формата выставляет `sizeChanged`; `VideoPipeline` в этом случае пересобирает `GpuConverter`+`NvEncoder`. Ручной курсорный оверлей в режиме окна не рисуется (курсор уже в кадре WGC). `RecoverWindow` при потере устройства пересоздаёт устройство, иначе пересоздаёт элемент/пул/сессию (до 8 попыток с backoff). Сборка без C++/WinRT/SDK не содержит WGC-код (`#ifdef SR_HAVE_WGC`), `OpenWindow` возвращает понятную ошибку. CMake подключает `cppwinrt`-заголовки Windows SDK и `windowsapp.lib`.
 
 ## 9. Расширяемость
 

@@ -169,10 +169,11 @@ struct VideoPipeline::Impl {
             // 1) Capture device / duplication.
             if (!captureOpen) {
                 err.clear();
-                if (capture.Open(cfg.monitorIndex, cfg.captureCursor, &err)) {
+                const bool opened = cfg.windowCapture ? capture.OpenWindow(cfg.windowHandle, true, &err) : capture.Open(cfg.monitorIndex, cfg.captureCursor, &err);
+                if (opened) {
                     captureOpen = true;
                 } else {
-                    SetError(L"Захват экрана: " + Utf8ToWide(err));
+                    SetError((cfg.windowCapture ? L"Захват окна: " : L"Захват экрана: ") + Utf8ToWide(err));
                     if (WaitInterruptible(500)) break;
                     continue;
                 }
@@ -243,6 +244,20 @@ struct VideoPipeline::Impl {
                     if (WaitInterruptible(backoffMs)) break;
                 }
                 continue;
+            }
+
+            // 3.5) Source size changed at runtime (window resized / display mode changed): rebuild the
+            // conversion + encoder chain for the new source dimensions.
+            {
+                int nw2 = 0, nh2 = 0;
+                DXGI_FORMAT nf2{};
+                if (capture.TakeSizeChanged(nw2, nh2, nf2)) {
+                    if (!buildChain()) {
+                        closeAll();
+                        if (WaitInterruptible(backoffMs)) break;
+                        continue;
+                    }
+                }
             }
 
             // 4) Paced capture until the next frame deadline.

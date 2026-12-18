@@ -19,6 +19,8 @@ struct VideoSettings {
     std::string container = "mp4";         // mp4 | mkv
     int monitorIndex = 0;
     std::string captureMode = "monitor";   // monitor | window
+    int64_t windowHandle = 0;              // HWND (as integer) for window capture
+    std::string windowTitle;               // last selected window title (for the UI)
     bool captureCursor = true;
     bool gpuScaling = true;
     bool lookahead = false;

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(ScreenReplay VERSION 0.1.0 LANGUAGES CXX)
+project(ScreenReplay VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -70,11 +70,26 @@ set(SR_CORE_SOURCES
     src/app/AppCore.cpp
 )
 
+# C++/WinRT headers for Windows Graphics Capture (window capture). Present in the Windows SDK.
+file(GLOB _sr_cppwinrt_dirs "C:/Program Files (x86)/Windows Kits/10/Include/*/cppwinrt")
+if(_sr_cppwinrt_dirs)
+    list(SORT _sr_cppwinrt_dirs)
+    list(GET _sr_cppwinrt_dirs -1 _sr_cppwinrt_latest)
+    if(EXISTS "${_sr_cppwinrt_latest}/winrt/Windows.Graphics.Capture.h")
+        set(SR_CPPWINRT_INCLUDE "${_sr_cppwinrt_latest}" CACHE PATH "C++/WinRT headers directory")
+        add_compile_definitions(SR_HAVE_WGC=1)
+    endif()
+endif()
+
 add_library(ScreenReplayCore STATIC ${SR_CORE_SOURCES})
 target_include_directories(ScreenReplayCore PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${SR_NVCODEC_DIR}/include"
 )
+if(SR_CPPWINRT_INCLUDE)
+    target_include_directories(ScreenReplayCore SYSTEM PUBLIC "${SR_CPPWINRT_INCLUDE}")
+    target_link_libraries(ScreenReplayCore PUBLIC windowsapp)
+endif()
 target_include_directories(ScreenReplayCore PRIVATE "${SR_FFMPEG_DIR}/include")
 
 set(SR_FFMPEG_LIBS

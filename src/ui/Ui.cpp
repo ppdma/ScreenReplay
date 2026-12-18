@@ -41,6 +41,7 @@ void Ui::BeginFrame() {
     clickHandled_ = false;
     beginEdit_ = false;
     clipDepth_ = 0;
+    blockClicks_ = st_.openCombo != -1;  // popup opened in an earlier frame is modal for clicks
     popup_ = Popup{};
 }
 
@@ -114,7 +115,7 @@ void Ui::DrawImage(ID2D1Bitmap* bmp, float x, float y, float w, float h) {
 }
 
 bool Ui::TakeClick(float x, float y, float w, float h) {
-    if (!in_.clicked || clickHandled_) return false;
+    if (!in_.clicked || clickHandled_ || blockClicks_) return false;
     if (!Hover(x, y, w, h)) return false;
     clickHandled_ = true;
     return true;

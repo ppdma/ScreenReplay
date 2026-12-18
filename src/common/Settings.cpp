@@ -39,6 +39,8 @@ Json ToJson(const Settings& s) {
         o.Set("container", v.container);
         o.Set("monitorIndex", v.monitorIndex);
         o.Set("captureMode", v.captureMode);
+        o.Set("windowHandle", v.windowHandle);
+        o.Set("windowTitle", v.windowTitle);
         o.Set("captureCursor", v.captureCursor);
         o.Set("gpuScaling", v.gpuScaling);
         o.Set("lookahead", v.lookahead);
@@ -180,6 +182,8 @@ Settings FromJson(const Json& j) {
         o.monitorIndex = ClampT(v->GetInt("monitorIndex", o.monitorIndex), 0, 15);
         o.captureMode = v->GetString("captureMode", o.captureMode);
         if (o.captureMode != "monitor" && o.captureMode != "window") o.captureMode = "monitor";
+        o.windowHandle = v->GetInt64("windowHandle", o.windowHandle);
+        o.windowTitle = v->GetString("windowTitle", o.windowTitle);
         o.captureCursor = v->GetBool("captureCursor", o.captureCursor);
         o.gpuScaling = v->GetBool("gpuScaling", o.gpuScaling);
         o.lookahead = v->GetBool("lookahead", o.lookahead);

@@ -102,6 +102,8 @@ struct RecordingManager::Impl {
     VideoPipelineConfig BuildPipelineConfig(const Settings& s) const {
         VideoPipelineConfig c;
         c.monitorIndex = s.video.monitorIndex;
+        c.windowCapture = ToLowerAscii(s.video.captureMode) == "window";
+        c.windowHandle = s.video.windowHandle;
         c.captureCursor = s.video.captureCursor;
         c.codec = ResolveCodec(s.video);
         c.width = s.video.width;
@@ -376,7 +378,7 @@ struct RecordingManager::Impl {
         if (x.codec != y.codec || x.width != y.width || x.height != y.height || x.sourceResolution != y.sourceResolution || x.fps != y.fps ||
             x.bitrateMbps != y.bitrateMbps || x.rateControl != y.rateControl || x.cq != y.cq || x.monitorIndex != y.monitorIndex ||
             x.captureCursor != y.captureCursor || x.encoderPreset != y.encoderPreset || x.keyframeIntervalSec != y.keyframeIntervalSec ||
-            x.lookahead != y.lookahead || x.splitMinutes != y.splitMinutes)
+            x.lookahead != y.lookahead || x.splitMinutes != y.splitMinutes || x.captureMode != y.captureMode || x.windowHandle != y.windowHandle)
             return true;
         const AudioSettings& p = a.audio;
         const AudioSettings& q = b.audio;

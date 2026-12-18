@@ -7,8 +7,24 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <vector>
+
+#ifdef SR_HAVE_WGC
+#include <unknwn.h>
+#include <windows.graphics.capture.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#endif
 
 namespace sr {
 
@@ -51,6 +67,37 @@ struct CaptureEngine::Impl {
     ComPtr<ID3D11Texture2D> cleanTex;
     D3D11_TEXTURE2D_DESC cleanDesc{};
 
+    // Window capture (Windows Graphics Capture) state.
+    bool windowMode = false;
+    HWND windowHwnd = nullptr;
+    int64_t windowHandleValue = 0;
+#ifdef SR_HAVE_WGC
+    struct WgcState {
+        std::mutex mu;
+        winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame pending{nullptr};
+        std::atomic<bool> closed{false};
+        HANDLE event = nullptr;
+        ~WgcState() {
+            if (event) CloseHandle(event);
+        }
+    };
+    std::shared_ptr<WgcState> wgc;
+    winrt::Windows::Graphics::Capture::GraphicsCaptureItem wgcItem{nullptr};
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool wgcPool{nullptr};
+    winrt::Windows::Graphics::Capture::GraphicsCaptureSession wgcSession{nullptr};
+    winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice wgcDevice{nullptr};
+    winrt::event_token wgcFrameToken{};
+    winrt::event_token wgcClosedToken{};
+    bool wgcFrameHooked = false;
+    bool wgcClosedHooked = false;
+    bool wgcRunning = false;
+    bool CreateDeviceForWindow(std::string* err);
+    bool StartWgc(std::string* err);
+    void StopWgc();
+    int AcquireWindowFrame(uint32_t timeoutMs, std::string* err);
+    bool RecoverWindow(std::string* err);
+#endif
+
     bool open = false;
     bool deviceRecreated = false;
     bool sizeChanged = false;
@@ -82,6 +129,9 @@ struct CaptureEngine::Impl {
     std::vector<uint8_t> cursorPixels;
 
     void ReleaseDeviceResources() {
+#ifdef SR_HAVE_WGC
+        StopWgc();
+#endif
         cachedRtv.Reset();
         cachedRtvTexture.Reset();
         cursorSrv.Reset();
@@ -113,6 +163,9 @@ struct CaptureEngine::Impl {
         cursorVisible = false;
         cursorPos = {0, 0};
         shapeDirty = false;
+        windowMode = false;
+        windowHwnd = nullptr;
+        windowHandleValue = 0;
     }
 
     bool CreateDeviceAndDuplication(std::string* err) {
@@ -307,6 +360,286 @@ struct CaptureEngine::Impl {
     }
 };
 
+
+#ifdef SR_HAVE_WGC
+namespace {
+namespace WGC = winrt::Windows::Graphics::Capture;
+namespace WGD = winrt::Windows::Graphics::DirectX;
+namespace WGD3 = winrt::Windows::Graphics::DirectX::Direct3D11;
+
+winrt::com_ptr<ID3D11Texture2D> TextureFromSurface(const WGD3::IDirect3DSurface& surface) {
+    winrt::com_ptr<ID3D11Texture2D> tex;
+    if (!surface) return tex;
+    try {
+        auto access = surface.as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+        if (FAILED(access->GetInterface(winrt::guid_of<ID3D11Texture2D>(), tex.put_void()))) return nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+    return tex;
+}
+}  // namespace
+
+bool CaptureEngine::Impl::CreateDeviceForWindow(std::string* err) {
+    // Prefer the adapter driving the monitor that contains the window.
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        const HMONITOR mon = MonitorFromWindow(windowHwnd, MONITOR_DEFAULTTONEAREST);
+        if (GetMonitorInfoW(mon, &mi)) {
+            for (const auto& d : HardwareDetector::EnumerateDisplays()) {
+                if (d.deviceName == mi.szDevice) {
+                    display = d;
+                    if (SUCCEEDED(factory->EnumAdapters1(d.adapterIndex, &adapter))) {
+                        // use this adapter
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL fl{};
+    const HRESULT hr = D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, ARRAYSIZE(levels),
+                                         D3D11_SDK_VERSION, &device, &fl, &context);
+    if (FAILED(hr)) {
+        if (err) *err = FormatStr("D3D11CreateDevice failed (0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+    return true;
+}
+
+void CaptureEngine::Impl::StopWgc() {
+    if (wgcPool && wgcFrameHooked) {
+        try {
+            wgcPool.FrameArrived(wgcFrameToken);
+        } catch (...) {
+        }
+    }
+    wgcFrameHooked = false;
+    if (wgcItem && wgcClosedHooked) {
+        try {
+            wgcItem.Closed(wgcClosedToken);
+        } catch (...) {
+        }
+    }
+    wgcClosedHooked = false;
+    if (wgcSession) {
+        try {
+            wgcSession.Close();
+        } catch (...) {
+        }
+        wgcSession = nullptr;
+    }
+    if (wgcPool) {
+        try {
+            wgcPool.Close();
+        } catch (...) {
+        }
+        wgcPool = nullptr;
+    }
+    wgcItem = nullptr;
+    wgcDevice = nullptr;
+    wgcRunning = false;
+    if (wgc) {
+        std::lock_guard<std::mutex> lk(wgc->mu);
+        if (wgc->pending) {
+            try {
+                wgc->pending.Close();
+            } catch (...) {
+            }
+            wgc->pending = nullptr;
+        }
+    }
+    wgc.reset();
+}
+
+bool CaptureEngine::Impl::StartWgc(std::string* err) {
+    try {
+        if (!windowHwnd || !IsWindow(windowHwnd)) {
+            if (err) *err = "Выбранное окно не существует";
+            return false;
+        }
+        if (!device) {
+            if (err) *err = "D3D11 device is not created";
+            return false;
+        }
+        auto interop = winrt::get_activation_factory<WGC::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        wgcItem = nullptr;
+        winrt::check_hresult(interop->CreateForWindow(windowHwnd, winrt::guid_of<WGC::GraphicsCaptureItem>(), winrt::put_abi(wgcItem)));
+
+        winrt::com_ptr<IDXGIDevice> dxgiDev;
+        winrt::check_hresult(device->QueryInterface(__uuidof(IDXGIDevice), dxgiDev.put_void()));
+        WGD3::IDirect3DDevice winrtDevice{nullptr};
+        winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.get(), reinterpret_cast<IInspectable**>(winrt::put_abi(winrtDevice))));
+        wgcDevice = winrtDevice;
+
+        const auto size = wgcItem.Size();
+        if (size.Width < 1 || size.Height < 1) {
+            if (err) *err = "Окно имеет нулевой размер (свёрнуто?)";
+            StopWgc();
+            return false;
+        }
+        auto st = std::make_shared<WgcState>();
+        st->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!st->event) {
+            if (err) *err = "CreateEvent failed";
+            StopWgc();
+            return false;
+        }
+        wgc = st;
+
+        wgcPool = WGC::Direct3D11CaptureFramePool::CreateFreeThreaded(winrtDevice, WGD::DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, size);
+        wgcFrameToken = wgcPool.FrameArrived([st](const WGC::Direct3D11CaptureFramePool& sender, const winrt::Windows::Foundation::IInspectable&) {
+            try {
+                auto frame = sender.TryGetNextFrame();
+                if (!frame) return;
+                std::lock_guard<std::mutex> lk(st->mu);
+                if (st->pending) {
+                    try {
+                        st->pending.Close();
+                    } catch (...) {
+                    }
+                }
+                st->pending = frame;
+                SetEvent(st->event);
+            } catch (...) {
+            }
+        });
+        wgcFrameHooked = true;
+        wgcClosedToken = wgcItem.Closed([st](const WGC::GraphicsCaptureItem&, const winrt::Windows::Foundation::IInspectable&) {
+            st->closed.store(true);
+            SetEvent(st->event);
+        });
+        wgcClosedHooked = true;
+
+        wgcSession = wgcPool.CreateCaptureSession(wgcItem);
+        try {
+            wgcSession.IsCursorCaptureEnabled(captureCursor);
+        } catch (const winrt::hresult_error&) {
+        }
+        try {
+            wgcSession.IsBorderRequired(false);  // Windows 11 20348+; older Windows 10 shows the system border
+        } catch (const winrt::hresult_error&) {
+        }
+        wgcSession.StartCapture();
+        wgcRunning = true;
+        width = static_cast<int>(size.Width);
+        height = static_cast<int>(size.Height);
+        format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        return true;
+    } catch (const winrt::hresult_error& e) {
+        if (err) *err = "Windows Graphics Capture: " + WideToUtf8(std::wstring(e.message().c_str())) + FormatStr(" (0x%08X)", static_cast<unsigned>(e.code().value));
+        StopWgc();
+        return false;
+    } catch (const std::exception& e) {
+        if (err) *err = std::string("Windows Graphics Capture: ") + e.what();
+        StopWgc();
+        return false;
+    }
+}
+
+int CaptureEngine::Impl::AcquireWindowFrame(uint32_t timeoutMs, std::string* err) {
+    auto st = wgc;
+    if (!open || !st) return kError;
+    const DWORD w = WaitForSingleObject(st->event, timeoutMs);
+    if (w == WAIT_TIMEOUT) return kTimeout;
+    if (st->closed.load()) return kAccessLost;
+    WGC::Direct3D11CaptureFrame frame{nullptr};
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        frame = st->pending;
+        st->pending = nullptr;
+    }
+    if (!frame) return kTimeout;
+    auto tex = TextureFromSurface(frame.Surface());
+    try {
+        frame.Close();
+    } catch (...) {
+    }
+    if (!tex) {
+        if (err) *err = "WGC frame has no D3D11 texture";
+        return kError;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    tex->GetDesc(&td);
+    bool needRecreate = !cleanTex;
+    if (!needRecreate) {
+        D3D11_TEXTURE2D_DESC cd{};
+        cleanTex->GetDesc(&cd);
+        needRecreate = cd.Width != td.Width || cd.Height != td.Height || cd.Format != td.Format;
+    }
+    if (needRecreate) {
+        D3D11_TEXTURE2D_DESC nd = td;
+        nd.MipLevels = 1;
+        nd.ArraySize = 1;
+        nd.Usage = D3D11_USAGE_DEFAULT;
+        nd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        nd.CPUAccessFlags = 0;
+        nd.MiscFlags = 0;
+        cleanTex.Reset();
+        const HRESULT chr = device->CreateTexture2D(&nd, nullptr, &cleanTex);
+        if (FAILED(chr)) {
+            if (err) *err = FormatStr("CreateTexture2D(clean frame) failed (0x%08X)", static_cast<unsigned>(chr));
+            return kError;
+        }
+        cleanDesc = nd;
+        const bool changed = static_cast<int>(td.Width) != width || static_cast<int>(td.Height) != height || td.Format != format;
+        width = static_cast<int>(td.Width);
+        height = static_cast<int>(td.Height);
+        format = td.Format;
+        if (changed) {
+            sizeChanged = true;
+            sizeChangedW = width;
+            sizeChangedH = height;
+            sizeChangedFormat = format;
+        }
+    }
+    context->CopyResource(cleanTex.Get(), tex.get());
+    return kFrame;
+}
+
+bool CaptureEngine::Impl::RecoverWindow(std::string* err) {
+    const bool deviceLost = !device || device->GetDeviceRemovedReason() != S_OK;
+    deviceRecreated = false;
+    StopWgc();
+    if (deviceLost) {
+        SR_WARN("capture(window): D3D11 device lost, recreating device");
+        ReleaseDeviceResources();
+        std::string lerr;
+        bool created = false;
+        for (int attempt = 0; attempt < 5 && !created; ++attempt) {
+            created = CreateDeviceForWindow(&lerr);
+            if (!created) Sleep(static_cast<DWORD>(200 * (attempt + 1)));
+        }
+        if (!created) {
+            if (err) *err = lerr;
+            return false;
+        }
+        deviceRecreated = true;
+    } else {
+        cleanTex.Reset();
+        cachedRtv.Reset();
+        cachedRtvTexture.Reset();
+    }
+    std::string lerr;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (StartWgc(&lerr)) {
+            open = true;
+            return true;
+        }
+        if (StopWgc(), true) {
+            // all attempts fail if window is gone; bounded retries cover temporary states
+            if (!IsWindow(windowHwnd) || !windowHwnd) break;
+        }
+        Sleep(static_cast<DWORD>(150 + attempt * 60));
+    }
+    if (err) *err = lerr.empty() ? std::string("Не удалось восстановить захват окна") : lerr;
+    return false;
+}
+#endif  // SR_HAVE_WGC
+
 CaptureEngine::CaptureEngine() : impl_(std::make_unique<Impl>()) {}
 CaptureEngine::~CaptureEngine() { Close(); }
 
@@ -327,6 +660,58 @@ bool CaptureEngine::Open(int monitorIndex, bool captureCursor, std::string* err)
         if (attempt < 2) Sleep(150);
     }
     return false;
+}
+
+bool CaptureEngine::OpenWindow(int64_t hwndValue, bool captureCursor, std::string* err) {
+    Close();
+#ifndef SR_HAVE_WGC
+    (void)hwndValue;
+    (void)captureCursor;
+    if (err) *err = "Захват окна не поддерживается в этой сборке (нужен Windows SDK с C++/WinRT)";
+    return false;
+#else
+    Impl& d = *impl_;
+    d.windowMode = true;
+    d.windowHandleValue = hwndValue;
+    d.windowHwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(hwndValue));
+    d.captureCursor = captureCursor;
+    if (!d.windowHwnd || !IsWindow(d.windowHwnd)) {
+        if (err) *err = "Выбранное окно не найдено";
+        d.ReleaseAll();
+        return false;
+    }
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        std::string lerr;
+        if (d.CreateDeviceForWindow(&lerr) && d.StartWgc(&lerr)) {
+            d.open = true;
+            SR_INFO("Capture opened (window mode): %dx%d", d.width, d.height);
+            return true;
+        }
+        d.ReleaseDeviceResources();
+        d.windowMode = true;
+        d.windowHwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(hwndValue));
+        d.captureCursor = captureCursor;
+        if (err) *err = lerr;
+        if (attempt < 2) Sleep(150);
+    }
+    d.ReleaseAll();
+    return false;
+#endif
+}
+
+bool CaptureEngine::IsWindowMode() const { return impl_ && impl_->windowMode; }
+int64_t CaptureEngine::WindowHandle() const { return impl_->windowHandleValue; }
+
+bool CaptureEngine::IsWindowCaptureSupported() {
+#ifdef SR_HAVE_WGC
+    try {
+        return WGC::GraphicsCaptureSession::IsSupported();
+    } catch (...) {
+        return false;
+    }
+#else
+    return false;
+#endif
 }
 
 void CaptureEngine::Close() {
@@ -356,7 +741,11 @@ bool CaptureEngine::TakeSizeChanged(int& newWidth, int& newHeight, DXGI_FORMAT& 
 
 int CaptureEngine::AcquireFrame(uint32_t timeoutMs, std::string* err) {
     Impl& d = *impl_;
-    if (!d.open || !d.dupl) return kError;
+    if (!d.open) return kError;
+#ifdef SR_HAVE_WGC
+    if (d.windowMode) return d.AcquireWindowFrame(timeoutMs, err);
+#endif
+    if (!d.dupl) return kError;
     DXGI_OUTDUPL_FRAME_INFO fi{};
     ComPtr<IDXGIResource> resource;
     const HRESULT hr = d.dupl->AcquireNextFrame(timeoutMs, &fi, &resource);
@@ -422,7 +811,7 @@ bool CaptureEngine::RenderWithCursor(ID3D11Texture2D* target, std::string* err) 
     }
     // Copy the clean frame into the caller's work texture, then alpha-blend the cursor on top.
     d.context->CopyResource(target, d.cleanTex.Get());
-    if (!d.captureCursor || !d.cursorVisible || !d.hasShape) return true;
+    if (d.windowMode || !d.captureCursor || !d.cursorVisible || !d.hasShape) return true;
     if (!d.EnsureCursorPipeline(err)) return false;
     if (d.shapeDirty || d.cursorTexW <= 0) {
         d.shapeDirty = false;
@@ -517,6 +906,9 @@ bool CaptureEngine::RenderWithCursor(ID3D11Texture2D* target, std::string* err) 
 bool CaptureEngine::Recover(std::string* err) {
     Impl& d = *impl_;
     d.deviceRecreated = false;
+#ifdef SR_HAVE_WGC
+    if (d.windowMode) return d.RecoverWindow(err);
+#endif
     const bool deviceLost = !d.device || d.device->GetDeviceRemovedReason() != S_OK;
     if (deviceLost) {
         SR_WARN("capture: D3D11 device lost, recreating device");

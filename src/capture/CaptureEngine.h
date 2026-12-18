@@ -28,6 +28,12 @@ public:
 
     // monitorIndex refers to HardwareDetector::EnumerateDisplays() order.
     bool Open(int monitorIndex, bool captureCursor, std::string* err = nullptr);
+    // Captures a single window via Windows Graphics Capture (Windows 10 1903+, cursor included by the OS).
+    // hwndValue is the window handle stored as int64 (settings.video.windowHandle).
+    bool OpenWindow(int64_t hwndValue, bool captureCursor, std::string* err = nullptr);
+    bool IsWindowMode() const;
+    int64_t WindowHandle() const;
+    static bool IsWindowCaptureSupported();
     void Close();
     bool IsOpen() const;
 

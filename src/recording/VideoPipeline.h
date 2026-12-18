@@ -17,6 +17,8 @@ namespace sr {
 
 struct VideoPipelineConfig {
     int monitorIndex = 0;
+    bool windowCapture = false;     // Windows Graphics Capture (window mode)
+    int64_t windowHandle = 0;       // HWND value for window capture
     bool captureCursor = true;
     VideoCodec codec = VideoCodec::H264;
     int width = 1920;

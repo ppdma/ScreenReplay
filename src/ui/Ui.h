@@ -125,6 +125,7 @@ private:
     int clipDepth_ = 0;
     bool committedAny_ = false;
     bool redrawRequested_ = false;
+    bool blockClicks_ = false;  // a combo popup is open: underlying widgets must not consume clicks
 };
 
 }  // namespace sr::ui

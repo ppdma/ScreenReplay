@@ -100,8 +100,24 @@ if ($recovered.Count -eq 1) {
     Check "crash: recovered file is a valid playable MP4 (duration $dur s)" ($p -match "RESULT=OK" -and $dur -ge 1.5) $p
 }
 
+# 8. Window capture (Windows Graphics Capture)
+$d8 = Join-Path $OutDir "rec_window"
+New-Item -ItemType Directory -Force -Path $d8 | Out-Null
+$np = Start-Process notepad.exe -PassThru
+Start-Sleep -Seconds 2
+$np.Refresh()
+if ($np.MainWindowHandle -ne 0) {
+    $o = Invoke-Cli @("record", "--sec", "3", "--codec", "h264", "--res", "1280x720", "--fps", "30", "--bitrate", "6", "--sys", "0", "--container", "mp4", "--window-hwnd", $np.MainWindowHandle.ToString(), "--save-dir", $d8, "--no-organize")
+    $dur = Num $o "DURATION"
+    Check "window capture (WGC) 720p30 3s: valid clip (duration $dur)" ($o -match "RESULT=OK" -and $o -match "SIZE=1280x720" -and $dur -ge 2.6 -and $dur -le 3.6) $o
+    Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+} else {
+    Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+    Check "window capture (WGC): notepad window handle available" $false ""
+}
+
 if ($IncludeSlow) {
-    # 8. Automatic splitting of long recordings (split every 1 minute, 68 seconds total)
+    # 9. Automatic splitting of long recordings (split every 1 minute, 68 seconds total)
     $d8 = Join-Path $OutDir "split"; New-Item -ItemType Directory -Force -Path $d8 | Out-Null
     $o = Invoke-Cli @("record", "--sec", "68", "--split", "1", "--codec", "h264", "--res", "1280x720", "--fps", "30", "--bitrate", "6", "--sys", "0", "--container", "mp4", "--save-dir", $d8, "--no-organize")
     $parts = @(Get-ChildItem $d8 -Filter "*.mp4")

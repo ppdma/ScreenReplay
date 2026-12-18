@@ -1,6 +1,7 @@
 // Page rendering, part 1: Home, Record, Replay, Triggers, Video, Audio.
 #include "ui/App.h"
 
+#include "capture/CaptureEngine.h"
 #include "common/Common.h"
 #include "common/Logger.h"
 #include "media/MediaTypes.h"
@@ -42,6 +43,45 @@ std::wstring CodecDisplay(const std::string& codec, const NvencInfo& nv) {
 void OpenFolder(const std::wstring& path) {
     EnsureDir(path);
     ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+struct CaptureWindowInfo {
+    HWND hwnd = nullptr;
+    std::wstring title;
+    std::string exe;
+};
+
+// Visible top-level windows in Z-order (most recently active first), excluding our own process.
+std::vector<CaptureWindowInfo> ListCaptureWindows() {
+    std::vector<CaptureWindowInfo> out;
+    struct Ctx {
+        std::vector<CaptureWindowInfo>* out;
+        DWORD selfPid;
+    } ctx{&out, GetCurrentProcessId()};
+    EnumWindows(
+        [](HWND h, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            auto* v = c->out;
+            if (!IsWindowVisible(h) || GetWindowTextLengthW(h) == 0) return TRUE;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            if (!pid || pid == c->selfPid) return TRUE;
+            wchar_t title[256]{};
+            GetWindowTextW(h, title, 256);
+            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (!proc) return TRUE;
+            wchar_t path[MAX_PATH * 2]{};
+            DWORD sz = _countof(path);
+            std::string exe;
+            if (QueryFullProcessImageNameW(proc, 0, path, &sz)) exe = WideToUtf8(FileNameOf(std::wstring(path, sz)));
+            CloseHandle(proc);
+            if (exe.empty()) return TRUE;
+            v->push_back({h, title, exe});
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    if (out.size() > 24) out.resize(24);
+    return out;
 }
 }  // namespace
 
@@ -198,28 +238,70 @@ void App::DrawRecordPage(float x, float y, float w) {
     bool changed = false;
     const float inner = w - 40.0f;
 
-    // Source panel.
+    // Source panel: monitor (DXGI) or window (Windows Graphics Capture).
     {
-        const float ph = 176.0f;
+        const bool winMode = ToLowerAscii(s_.video.captureMode) == "window";
+        const bool wgcSupported = CaptureEngine::IsWindowCaptureSupported();
+        const float ph = winMode ? 214.0f : 190.0f;
         ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
         ui_->Text(x + 20, y + 12, inner, 20, L"Источник", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
-        const auto& displays = core_.Displays();
-        std::vector<std::wstring> opts;
-        for (const auto& d : displays) {
-            opts.push_back(d.deviceName + FormatStrW(L" — %dx%d, %d Гц", d.width, d.height, d.refreshHz) + (d.primary ? L" (основной)" : L""));
-        }
-        if (opts.empty()) opts.push_back(L"Мониторы не найдены");
-        int cur = std::clamp(s_.video.monitorIndex, 0, static_cast<int>(opts.size()) - 1);
-        const int sel = ui_->Combo(2001, x + 20, y + 38, 420, L"Монитор", opts, cur);
-        if (sel != cur) {
-            s_.video.monitorIndex = sel;
+        const std::vector<std::wstring> modes = {L"Монитор — DXGI Desktop Duplication", L"Окно приложения — Windows Graphics Capture"};
+        const int mcur = winMode ? 1 : 0;
+        const int msel = ui_->Combo(2013, x + 20, y + 38, 380, L"Режим захвата", modes, mcur);
+        if (msel != mcur) {
+            s_.video.captureMode = msel == 1 ? "window" : "monitor";
             changed = true;
         }
-        ui_->Text(x + 460, y + 42, w - 480, 52, L"Захват рабочего стола через DXGI Desktop Duplication: кадры остаются в видеопамяти и сразу передаются в GPU-конвертер и NVENC.", 12.0f,
-                  DWRITE_FONT_WEIGHT_NORMAL, kTextMuted, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        if (ui_->Toggle(10, x + 20, y + 100, inner, L"Захватывать курсор", L"Курсор отрисовывается на GPU поверх кадра", s_.video.captureCursor)) {
-            s_.video.captureCursor = !s_.video.captureCursor;
-            changed = true;
+        if (!winMode) {
+            const auto& displays = core_.Displays();
+            std::vector<std::wstring> opts;
+            for (const auto& d : displays) {
+                opts.push_back(d.deviceName + FormatStrW(L" — %dx%d, %d Гц", d.width, d.height, d.refreshHz) + (d.primary ? L" (основной)" : L""));
+            }
+            if (opts.empty()) opts.push_back(L"Мониторы не найдены");
+            const int cur = std::clamp(s_.video.monitorIndex, 0, static_cast<int>(opts.size()) - 1);
+            const int sel = ui_->Combo(2001, x + 20, y + 92, 420, L"Монитор", opts, cur);
+            if (sel != cur) {
+                s_.video.monitorIndex = sel;
+                changed = true;
+            }
+            ui_->Text(x + 460, y + 44, w - 480, 84, L"Захват рабочего стола через DXGI Desktop Duplication: кадры остаются в видеопамяти и сразу передаются в GPU-конвертер и NVENC.", 12.0f,
+                      DWRITE_FONT_WEIGHT_NORMAL, kTextMuted, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            if (ui_->Toggle(10, x + 20, y + 142, inner, L"Захватывать курсор", L"Курсор отрисовывается на GPU поверх кадра", s_.video.captureCursor)) {
+                s_.video.captureCursor = !s_.video.captureCursor;
+                changed = true;
+            }
+        } else {
+            const auto wins = ListCaptureWindows();
+            std::vector<std::wstring> opts;
+            std::vector<int64_t> handles;
+            opts.push_back(L"— выберите окно —");
+            handles.push_back(0);
+            int cur = 0;
+            for (const auto& wn : wins) {
+                std::wstring title = wn.title.size() > 56 ? wn.title.substr(0, 53) + L"…" : wn.title;
+                opts.push_back(title + L"  —  " + Utf8ToWide(wn.exe));
+                handles.push_back(static_cast<int64_t>(reinterpret_cast<intptr_t>(wn.hwnd)));
+                if (static_cast<int64_t>(reinterpret_cast<intptr_t>(wn.hwnd)) == s_.video.windowHandle) cur = static_cast<int>(opts.size()) - 1;
+            }
+            if (s_.video.windowHandle != 0 && (cur == 0 || handles[static_cast<size_t>(cur)] != s_.video.windowHandle)) {
+                opts.push_back(L"Выбранное окно (" + (s_.video.windowTitle.empty() ? std::wstring(L"закрыто или скрыто") : Utf8ToWide(s_.video.windowTitle)) + L")");
+                handles.push_back(s_.video.windowHandle);
+                cur = static_cast<int>(opts.size()) - 1;
+            }
+            const int sel = ui_->Combo(2014, x + 20, y + 92, 560, L"Окно для захвата", opts, cur);
+            if (sel != cur && sel > 0 && sel < static_cast<int>(handles.size()) && handles[static_cast<size_t>(sel)] != 0) {
+                s_.video.windowHandle = handles[static_cast<size_t>(sel)];
+                for (const auto& wn : wins) {
+                    if (static_cast<int64_t>(reinterpret_cast<intptr_t>(wn.hwnd)) == s_.video.windowHandle) s_.video.windowTitle = WideToUtf8(wn.title);
+                }
+                changed = true;
+            }
+            std::wstring note = L"Захват окна через Windows Graphics Capture; курсор добавляется системой. На Windows 10 вокруг окна показывается жёлтая рамка (ограничение ОС), в Windows 11 её можно скрыть. ";
+            if (!wgcSupported) note += L"В этой системе или сборке Windows Graphics Capture недоступен. ";
+            if (s_.video.windowHandle != 0) note += L"Выбрано: " + (s_.video.windowTitle.empty() ? std::wstring(L"—") : Utf8ToWide(s_.video.windowTitle)) + L".";
+            ui_->Text(x + 600, y + 92, w - 620, 96, note, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, wgcSupported ? kTextMuted : kWarning,
+                      DWRITE_TEXT_ALIGNMENT_LEADING, true);
         }
         y += ph + 16.0f;
     }

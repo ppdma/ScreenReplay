@@ -183,6 +183,10 @@ void ApplyCliOverrides(Settings& s, const Args& a) {
     if (a.Has("container")) s.video.container = a.Get("container");
     if (a.Has("monitor")) s.video.monitorIndex = a.GetInt("monitor", 0);
     if (a.Has("cursor")) s.video.captureCursor = a.GetInt("cursor", 1) != 0;
+    if (a.Has("window-hwnd")) {
+        s.video.captureMode = "window";
+        s.video.windowHandle = std::strtoll(a.Get("window-hwnd").c_str(), nullptr, 0);
+    }
     if (a.Has("preset")) s.video.encoderPreset = a.Get("preset");
     if (a.Has("keyint")) s.video.keyframeIntervalSec = a.GetInt("keyint", 2);
     if (a.Has("split")) s.video.splitMinutes = a.GetInt("split", 0);
@@ -433,6 +437,38 @@ int CmdIdle(const Args& a) {
     return 0;
 }
 
+int CmdWindows() {
+    struct Item {
+        HWND hwnd;
+        std::wstring title;
+        std::string exe;
+    };
+    std::vector<Item> items;
+    EnumWindows(
+        [](HWND h, LPARAM lp) -> BOOL {
+            auto* out = reinterpret_cast<std::vector<Item>*>(lp);
+            if (!IsWindowVisible(h) || GetWindowTextLengthW(h) == 0) return TRUE;
+            wchar_t title[256]{};
+            GetWindowTextW(h, title, 256);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            HANDLE proc = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+            std::string exe;
+            if (proc) {
+                wchar_t path[MAX_PATH * 2]{};
+                DWORD size = _countof(path);
+                if (QueryFullProcessImageNameW(proc, 0, path, &size)) exe = WideToUtf8(FileNameOf(std::wstring(path, size)));
+                CloseHandle(proc);
+            }
+            out->push_back({h, title, exe});
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&items));
+    for (const auto& it : items) PrintUtf8(FormatStr("WINDOW=%lld|%s|%s\n", static_cast<long long>(reinterpret_cast<intptr_t>(it.hwnd)), WideToUtf8(it.title).c_str(), it.exe.c_str()));
+    PrintUtf8("COUNT=" + std::to_string(items.size()) + "\nRESULT=OK\n");
+    return 0;
+}
+
 int CmdProbe(const Args& a, int argc, char** argv, int argStart) {
     (void)a;
     if (argStart >= argc) {
@@ -484,6 +520,7 @@ int wmain(int argc, wchar_t** wargv) {
     else if (cmd == "screenshot") rc = CmdScreenshot(a);
     else if (cmd == "recover") rc = CmdRecover(a);
     else if (cmd == "idle") rc = CmdIdle(a);
+    else if (cmd == "windows") rc = CmdWindows();
     else {
         PrintUsage();
         rc = 1;
