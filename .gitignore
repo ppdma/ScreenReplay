@@ -1,0 +1,20 @@
+# ScreenReplay build artifacts
+/build/
+/dist/
+/out/
+*.user
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.log
+.vs/
+.cache/
+compile_commands.json
+
+# Locally fetched third-party binaries (restored by scripts/fetch-deps.ps1)
+/third_party/ffmpeg/
+
+# Test / benchmark output
+/benchmarks/output/

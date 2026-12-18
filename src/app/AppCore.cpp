@@ -1,0 +1,372 @@
+#include "app/AppCore.h"
+
+#include "common/Common.h"
+#include "common/Logger.h"
+#include "storage/Screenshot.h"
+#include "storage/StorageManager.h"
+
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <set>
+
+namespace sr {
+
+struct AppCore::Impl {
+    AppCore* owner = nullptr;
+    std::unique_ptr<SettingsManager> settings;
+    std::unique_ptr<RecordingManager> recorder;
+    std::unique_ptr<HotkeyManager> hotkeys;
+    std::unique_ptr<EventTriggerEngine> triggers;
+    std::unique_ptr<PerformanceMonitor> perf;
+    std::unique_ptr<GalleryManager> gallery;
+    HardwareInfo hardware;
+    std::vector<DisplayInfo> displays;
+    std::vector<AudioDeviceInfo> audioDevices;
+    mutable std::mutex perfMu;
+    PerfSample lastPerf;
+    bool initialized = false;
+    std::atomic<bool> shuttingDown{false};
+
+    struct HotkeyPlan {
+        int id;
+        std::string combo;
+        std::string label;
+        bool isPtt = false;
+    };
+
+    static std::vector<HotkeyPlan> BuildPlan(const Settings& s, std::vector<std::string>* names = nullptr) {
+        std::vector<HotkeyPlan> plan;
+        plan.push_back({kHotkeyRecord, s.hotkeys.record, "Запись"});
+        plan.push_back({kHotkeySaveReplay, s.hotkeys.saveReplay, "Сохранить повтор"});
+        plan.push_back({kHotkeyToggleReplay, s.hotkeys.toggleReplay, "Мгновенные повторы"});
+        plan.push_back({kHotkeyToggleMic, s.hotkeys.toggleMic, "Микрофон"});
+        plan.push_back({kHotkeyOpenUi, s.hotkeys.openUi, "Открыть интерфейс"});
+        plan.push_back({kHotkeyScreenshot, s.hotkeys.screenshot, "Скриншот"});
+        if (s.audio.pushToTalk) plan.push_back({kHotkeyPushToTalk, s.hotkeys.pushToTalk, "Push-to-Talk", true});
+        for (size_t i = 0; i < s.triggers.customHotkeys.size(); ++i) {
+            const CustomTriggerHotkey& c = s.triggers.customHotkeys[i];
+            if (!c.enabled || Trim(c.hotkey).empty()) continue;
+            plan.push_back({kHotkeyCustomBase + static_cast<int>(i), c.hotkey, c.name.empty() ? c.hotkey : c.name});
+        }
+        return plan;
+    }
+
+    struct ValidationError {
+        std::string label;
+        std::string combo;
+        std::string message;
+    };
+
+    // Validates hotkeys (syntax, duplicates, conflicts with other applications) and registers them.
+    // On failure nothing remains registered and the error list is returned.
+    std::vector<ValidationError> ValidateAndRegister(const Settings& s, bool applyPtt) {
+        std::vector<ValidationError> errors;
+        const auto plan = BuildPlan(s);
+        // 1) Syntax + duplicates within our own set.
+        std::set<std::pair<UINT, UINT>> seen;
+        for (const auto& p : plan) {
+            if (Trim(p.combo).empty()) continue;
+            Hotkey hk;
+            std::string e;
+            if (!ParseHotkey(p.combo, hk, &e)) {
+                errors.push_back({p.label, p.combo, e});
+                continue;
+            }
+            if (!seen.insert({hk.mods, hk.vk}).second) {
+                errors.push_back({p.label, p.combo, "Комбинация назначена на два действия"});
+            }
+        }
+        // 2) Free our own global registrations so probes for swapped combinations are not false positives.
+        const bool pttWasActive = hotkeys && hotkeys->IsPttHooked();
+        if (hotkeys) hotkeys->UnregisterAll();
+        if (!errors.empty()) {
+            if (hotkeys && pttWasActive) {
+                // restore PTT hook for the unchanged settings is caller's job on rollback
+            }
+            return errors;
+        }
+        // 3) Probe global availability (other applications) before registering anything.
+        for (const auto& p : plan) {
+            if (Trim(p.combo).empty()) continue;
+            std::string e;
+            if (!hotkeys->Validate(p.combo, 0, &e)) {
+                errors.push_back({p.label, p.combo, e});
+            }
+        }
+        if (!errors.empty()) return errors;
+        // 4) Register everything.
+        for (const auto& p : plan) {
+            if (Trim(p.combo).empty()) continue;
+            std::string e;
+            if (p.isPtt) {
+                if (applyPtt) hotkeys->RegisterPtt(p.combo, true);
+            } else if (!hotkeys->Register(p.id, p.combo, &e)) {
+                errors.push_back({p.label, p.combo, e});
+            }
+        }
+        if (!errors.empty()) {
+            hotkeys->UnregisterAll();
+            return errors;
+        }
+        return errors;
+    }
+
+    std::string JoinErrors(const std::vector<ValidationError>& errs) const {
+        std::string out;
+        for (const auto& e : errs) {
+            if (!out.empty()) out += "; ";
+            out += e.label + " (" + e.combo + "): " + e.message;
+        }
+        return out;
+    }
+
+    void RegisterHotkeysBestEffort(const Settings& s) {
+        const auto errs = ValidateAndRegister(s, true);
+        if (!errs.empty()) SR_WARN("hotkeys: %s", JoinErrors(errs).c_str());
+    }
+
+    void Notify(const std::wstring& title, const std::wstring& message, bool isError) {
+        if (owner && owner->OnNotify && !shuttingDown.load()) owner->OnNotify(title, message, isError);
+    }
+};
+
+AppCore::AppCore() : impl_(std::make_unique<Impl>()) { impl_->owner = this; }
+AppCore::~AppCore() { Shutdown(); }
+
+bool AppCore::Initialize(const std::wstring& settingsPath) {
+    Impl& d = *impl_;
+    if (d.initialized) return true;
+    Logger::Instance().Init(JoinPath(DefaultDataDir(), L"logs\\screenreplay.log"), LogLevel::Info);
+    SR_INFO("ScreenReplay %s starting", SR_VERSION);
+
+    d.settings = std::make_unique<SettingsManager>(settingsPath);
+    d.settings->Load();
+
+    d.recorder = std::make_unique<RecordingManager>();
+    d.recorder->OnReplaySaved = [this](const std::wstring& path, bool ok, const std::wstring& msg) {
+        Impl& di = *impl_;
+        if (di.shuttingDown.load()) return;
+        Settings s = di.settings ? di.settings->Snapshot() : Settings{};
+        if (!s.recording.notifications) return;
+        if (ok) di.Notify(L"ScreenReplay — повтор сохранён", FileNameOf(path), false);
+        else di.Notify(L"ScreenReplay — ошибка сохранения повтора", msg.empty() ? path : msg, true);
+    };
+    d.recorder->OnRecordingFinalized = [this](const std::wstring& path, bool ok, const std::wstring& msg) {
+        Impl& di = *impl_;
+        if (di.shuttingDown.load()) return;
+        Settings s = di.settings ? di.settings->Snapshot() : Settings{};
+        if (s.recording.notifications) {
+            if (ok) di.Notify(L"ScreenReplay — запись сохранена", FileNameOf(path), false);
+            else di.Notify(L"ScreenReplay — ошибка записи", msg.empty() ? path : msg, true);
+        }
+        if (di.owner && di.owner->OnStateChanged) di.owner->OnStateChanged();
+    };
+    d.recorder->OnAudioLevel = [this](int track, float db) {
+        if (impl_->triggers && !impl_->shuttingDown.load()) impl_->triggers->UpdateAudioLevel(track, db);
+    };
+    d.recorder->Initialize(d.settings.get());
+
+    d.hotkeys = std::make_unique<HotkeyManager>();
+    if (d.hotkeys->Init()) {
+        d.hotkeys->SetHandler([this](int id) { HandleHotkey(id); });
+        d.hotkeys->SetPttHandler([this](bool down) { SetPttDown(down); });
+        d.RegisterHotkeysBestEffort(d.settings->Snapshot());
+    } else {
+        SR_WARN("hotkey window could not be created");
+    }
+
+    d.triggers = std::make_unique<EventTriggerEngine>();
+    d.triggers->Initialize(d.settings->Snapshot(), [this](const TriggerEvent& ev) {
+        Impl& di = *impl_;
+        if (di.shuttingDown.load() || !di.recorder) return;
+        if (!di.recorder->IsReplayEnabled()) {
+            SR_INFO("trigger '%s' fired but instant replay is disabled", WideToUtf8(ev.name).c_str());
+            return;
+        }
+        const std::wstring tag = L"Auto_" + StorageManager::SanitizeName(ev.name.empty() ? std::wstring(L"Trigger") : ev.name);
+        di.recorder->SaveReplayWithPostWindow(ev.preSeconds, ev.postSeconds, tag);
+    });
+
+    d.perf = std::make_unique<PerformanceMonitor>();
+    d.perf->Init(StorageManager::ResolveSaveDir(d.settings->Snapshot()));
+    d.gallery = std::make_unique<GalleryManager>(StorageManager::ResolveSaveDir(d.settings->Snapshot()));
+    d.hardware = d.recorder->Hardware();
+    d.displays = HardwareDetector::EnumerateDisplays();
+    d.audioDevices = EnumerateAudioDevices();
+    d.initialized = true;
+    return true;
+}
+
+void AppCore::Shutdown() {
+    Impl& d = *impl_;
+    if (!d.initialized) return;
+    d.shuttingDown.store(true);
+    if (d.triggers) d.triggers->Shutdown();
+    if (d.hotkeys) d.hotkeys->Shutdown();
+    if (d.recorder) d.recorder->Shutdown();
+    if (d.perf) d.perf->Shutdown();
+    d.triggers.reset();
+    d.hotkeys.reset();
+    d.recorder.reset();
+    d.perf.reset();
+    d.gallery.reset();
+    d.settings.reset();
+    d.initialized = false;
+    OnNotify = nullptr;
+    OnStateChanged = nullptr;
+    OnOpenUi = nullptr;
+    SR_INFO("ScreenReplay stopped");
+    Logger::Instance().Shutdown();
+}
+
+Settings AppCore::SnapshotSettings() { return impl_->settings->Snapshot(); }
+
+bool AppCore::ApplySettings(Settings newSettings, std::wstring* err) {
+    Impl& d = *impl_;
+    // Clamp/normalize a few fields.
+    newSettings.video.width &= ~1;
+    newSettings.video.height &= ~1;
+    const Settings old = d.settings->Snapshot();
+    const auto errs = d.ValidateAndRegister(newSettings, true);
+    if (!errs.empty()) {
+        // Roll back global hotkey registrations to the old configuration.
+        d.hotkeys->UnregisterAll();
+        d.RegisterHotkeysBestEffort(old);
+        if (err) *err = Utf8ToWide(d.JoinErrors(errs));
+        return false;
+    }
+    d.settings->Set(newSettings);
+    if (!d.settings->Save()) SR_WARN("settings: save failed");
+    // Push to the engines.
+    d.recorder->SetPushToTalkActive(newSettings.audio.pushToTalk);
+    d.recorder->ApplySettings(newSettings);
+    d.triggers->ApplySettings(newSettings);
+    d.gallery->SetSaveDir(StorageManager::ResolveSaveDir(newSettings));
+    d.perf->Init(StorageManager::ResolveSaveDir(newSettings));
+    if (d.displays.empty()) d.displays = HardwareDetector::EnumerateDisplays();
+    if (d.audioDevices.empty()) d.audioDevices = EnumerateAudioDevices();
+    if (err) err->clear();
+    if (OnStateChanged) OnStateChanged();
+    return true;
+}
+
+void AppCore::SetReplayEnabled(bool on) {
+    Impl& d = *impl_;
+    if (d.recorder->IsReplayEnabled() == on) return;
+    d.recorder->SetReplayEnabled(on);
+    const bool actual = d.recorder->IsReplayEnabled();
+    d.settings->Modify([actual](Settings& s) { s.replay.enabled = actual; });
+    d.settings->Save();
+    if (on && !actual) {
+        const RecordingState st = d.recorder->GetState();
+        d.Notify(L"ScreenReplay", L"Не удалось включить мгновенные повторы: " + (st.lastError.empty() ? std::wstring(L"неизвестная ошибка") : st.lastError), true);
+    } else if (d.settings->Snapshot().recording.notifications) {
+        d.Notify(L"ScreenReplay", on ? L"Мгновенные повторы включены" : L"Мгновенные повторы выключены", false);
+    }
+    if (OnStateChanged) OnStateChanged();
+}
+
+bool AppCore::StartRecording() {
+    Impl& d = *impl_;
+    std::string err;
+    if (!d.recorder->StartRecording(&err)) {
+        d.Notify(L"ScreenReplay", L"Не удалось начать запись: " + Utf8ToWide(err), true);
+        return false;
+    }
+    if (d.settings->Snapshot().recording.notifications) d.Notify(L"ScreenReplay", L"Запись начата", false);
+    if (OnStateChanged) OnStateChanged();
+    return true;
+}
+
+void AppCore::StopRecording() {
+    Impl& d = *impl_;
+    if (!d.recorder->IsRecording()) return;
+    d.recorder->StopRecording();
+    if (OnStateChanged) OnStateChanged();
+}
+
+void AppCore::ToggleRecording() {
+    if (impl_->recorder->IsRecording()) StopRecording();
+    else StartRecording();
+}
+
+void AppCore::SaveReplay() {
+    Impl& d = *impl_;
+    if (!d.recorder->IsReplayEnabled()) {
+        d.Notify(L"ScreenReplay", L"Мгновенные повторы выключены (Alt+F8 — включить)", true);
+        return;
+    }
+    ReplaySaveRequest req;
+    req.windowSeconds = -1;
+    req.tag = L"Replay";
+    d.recorder->SaveReplay(req);
+    if (OnStateChanged) OnStateChanged();
+}
+
+void AppCore::ToggleMicMuted() {
+    Impl& d = *impl_;
+    const bool muted = !d.recorder->IsMicMuted();
+    d.recorder->SetMicMuted(muted);
+    d.settings->Save();
+    if (d.settings->Snapshot().recording.notifications) d.Notify(L"ScreenReplay", muted ? L"Микрофон выключен" : L"Микрофон включён", false);
+    if (OnStateChanged) OnStateChanged();
+}
+
+void AppCore::TakeScreenshot() {
+    Impl& d = *impl_;
+    const Settings s = d.settings->Snapshot();
+    const std::wstring game = s.recording.gameDetection ? StorageManager::DetectForegroundGame() : L"Desktop";
+    const std::wstring dir = StorageManager::TargetDirectory(s, game);
+    EnsureDir(dir);
+    const std::wstring path = JoinPath(dir, StorageManager::MakeBaseName(L"Screenshot") + L".png");
+    std::wstring err;
+    if (SavePrimaryScreenshotPng(path, &err)) {
+        if (s.recording.notifications) d.Notify(L"ScreenReplay — скриншот", FileNameOf(path), false);
+    } else {
+        d.Notify(L"ScreenReplay — скриншот", L"Не удалось сохранить скриншот: " + err, true);
+    }
+}
+
+void AppCore::SetPttDown(bool down) {
+    impl_->recorder->SetPushToTalkDown(down);
+}
+
+void AppCore::HandleHotkey(int id) {
+    Impl& d = *impl_;
+    if (id == kHotkeyRecord) ToggleRecording();
+    else if (id == kHotkeySaveReplay) SaveReplay();
+    else if (id == kHotkeyToggleReplay) SetReplayEnabled(!d.recorder->IsReplayEnabled());
+    else if (id == kHotkeyToggleMic) ToggleMicMuted();
+    else if (id == kHotkeyOpenUi) {
+        if (OnOpenUi) OnOpenUi();
+    } else if (id == kHotkeyScreenshot) TakeScreenshot();
+    else if (id >= kHotkeyCustomBase) d.triggers->NotifyCustomHotkey(static_cast<size_t>(id - kHotkeyCustomBase));
+}
+
+RecordingState AppCore::State() const { return impl_->recorder->GetState(); }
+
+PerfSample AppCore::SamplePerf() {
+    Impl& d = *impl_;
+    PerfSample s = d.perf->Sample();
+    std::lock_guard<std::mutex> lk(d.perfMu);
+    d.lastPerf = s;
+    return s;
+}
+
+PerfSample AppCore::LastPerf() const {
+    std::lock_guard<std::mutex> lk(impl_->perfMu);
+    return impl_->lastPerf;
+}
+
+SettingsManager& AppCore::Config() { return *impl_->settings; }
+RecordingManager& AppCore::Recorder() { return *impl_->recorder; }
+HotkeyManager& AppCore::Hotkeys() { return *impl_->hotkeys; }
+EventTriggerEngine& AppCore::Triggers() { return *impl_->triggers; }
+PerformanceMonitor& AppCore::PerfMon() { return *impl_->perf; }
+GalleryManager& AppCore::Gallery() { return *impl_->gallery; }
+const HardwareInfo& AppCore::Hardware() { return impl_->hardware; }
+const std::vector<DisplayInfo>& AppCore::Displays() { return impl_->displays; }
+const std::vector<AudioDeviceInfo>& AppCore::AudioDevices() { return impl_->audioDevices; }
+
+}  // namespace sr

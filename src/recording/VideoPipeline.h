@@ -1,0 +1,79 @@
+// Video pipeline: DXGI capture -> GPU cursor overlay -> GPU BGRA->NV12 conversion -> NVENC -> packets.
+// One dedicated capture/encode thread; CFR pacing with duplicate frames; automatic recovery.
+#pragma once
+
+#include "audio/AudioEngine.h"
+#include "encoder/NvEncoder.h"
+#include "media/MediaTypes.h"
+#include "media/Packet.h"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+
+namespace sr {
+
+struct VideoPipelineConfig {
+    int monitorIndex = 0;
+    bool captureCursor = true;
+    VideoCodec codec = VideoCodec::H264;
+    int width = 1920;
+    int height = 1080;
+    bool sourceResolution = false;
+    int fps = 60;
+    int bitrateKbps = 20000;
+    RateControlMode rc = RateControlMode::Cbr;
+    int cqp = 22;
+    int keyframeIntervalSec = 2;
+    std::string preset = "P4";
+    bool lookahead = false;
+    bool gpuScaling = true;
+    AudioEngineConfig audio;
+};
+
+struct PipelineStats {
+    bool running = false;
+    bool audioRunning = false;
+    bool haveVideoStream = false;
+    double encodeFps = 0.0;
+    double bitrateKbps = 0.0;
+    int64_t encodedFrames = 0;
+    int64_t droppedFrames = 0;
+    int srcWidth = 0;
+    int srcHeight = 0;
+    int encWidth = 0;
+    int encHeight = 0;
+    std::wstring lastError;
+    AudioEngine::Stats audio;
+};
+
+class VideoPipeline {
+public:
+    using PacketCallback = std::function<void(Packet&&)>;
+
+    VideoPipeline();
+    ~VideoPipeline();
+    VideoPipeline(const VideoPipeline&) = delete;
+    VideoPipeline& operator=(const VideoPipeline&) = delete;
+
+    bool Start(const VideoPipelineConfig& cfg, PacketCallback onPacket, std::string* err = nullptr);
+    void Stop();
+    bool IsRunning() const;
+
+    PipelineStats Stats() const;
+    // Stream description of the currently encoded video. extradata is filled after the first keyframe.
+    VideoStreamInfo StreamInfo() const;
+    // Triggers an IDR on the next encoded frame (used when attaching a recording to a running replay pipeline).
+    void RequestKeyframe();
+
+    AudioEngine& Audio();
+    const AudioEngine& Audio() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace sr

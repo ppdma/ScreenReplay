@@ -1,0 +1,581 @@
+#include "capture/CaptureEngine.h"
+
+#include "common/Logger.h"
+
+#include <d3dcompiler.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace sr {
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+const char* kCursorShaderSrc = R"(
+struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; };
+struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+PSIn VSMain(VSIn i) { PSIn o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; return o; }
+Texture2D cursorTex : register(t0);
+SamplerState cursorSampler : register(s0);
+float4 PSMain(PSIn i) : SV_TARGET { return cursorTex.Sample(cursorSampler, i.uv); }
+)";
+
+struct CursorVertex {
+    float x, y, u, v;
+};
+
+bool IsSupportedFrameFormat(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R16G16B16A16_FLOAT;
+}
+
+}  // namespace
+
+struct CaptureEngine::Impl {
+    int monitorIndex = 0;
+    bool captureCursor = true;
+    DisplayInfo display;
+    int width = 0, height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    ComPtr<IDXGIFactory1> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<IDXGIOutput1> output;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGIOutputDuplication> dupl;
+    ComPtr<ID3D11Texture2D> cleanTex;
+    D3D11_TEXTURE2D_DESC cleanDesc{};
+
+    bool open = false;
+    bool deviceRecreated = false;
+    bool sizeChanged = false;
+    int sizeChangedW = 0, sizeChangedH = 0;
+    DXGI_FORMAT sizeChangedFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    // Cursor state.
+    std::vector<uint8_t> cursorShape;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO cursorInfo{};
+    bool hasShape = false;
+    bool shapeDirty = false;
+    POINT cursorPos{0, 0};
+    bool cursorVisible = false;
+
+    // Cursor rendering resources.
+    bool cursorPipelineTried = false;
+    bool cursorPipelineOk = false;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11BlendState> blend;
+    ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11Buffer> vb;
+    ComPtr<ID3D11Texture2D> cursorTex;
+    ComPtr<ID3D11ShaderResourceView> cursorSrv;
+    ComPtr<ID3D11RenderTargetView> cachedRtv;
+    ComPtr<ID3D11Texture2D> cachedRtvTexture;
+    int cursorTexW = 0, cursorTexH = 0;
+    std::vector<uint8_t> cursorPixels;
+
+    void ReleaseDeviceResources() {
+        cachedRtv.Reset();
+        cachedRtvTexture.Reset();
+        cursorSrv.Reset();
+        cursorTex.Reset();
+        vb.Reset();
+        sampler.Reset();
+        blend.Reset();
+        layout.Reset();
+        ps.Reset();
+        vs.Reset();
+        cursorPipelineTried = false;
+        cursorPipelineOk = false;
+        cursorTexW = cursorTexH = 0;
+        cursorPixels.clear();
+        dupl.Reset();
+        cleanTex.Reset();
+        context.Reset();
+        device.Reset();
+    }
+
+    void ReleaseAll() {
+        ReleaseDeviceResources();
+        output.Reset();
+        adapter.Reset();
+        factory.Reset();
+        open = false;
+        hasShape = false;
+        cursorShape.clear();
+        cursorVisible = false;
+        cursorPos = {0, 0};
+        shapeDirty = false;
+    }
+
+    bool CreateDeviceAndDuplication(std::string* err) {
+        const auto displays = HardwareDetector::EnumerateDisplays();
+        if (monitorIndex < 0 || monitorIndex >= static_cast<int>(displays.size())) {
+            if (err) *err = "Выбранный монитор не найден";
+            return false;
+        }
+        display = displays[monitorIndex];
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            if (err) *err = "CreateDXGIFactory1 failed";
+            return false;
+        }
+        if (FAILED(factory->EnumAdapters1(display.adapterIndex, &adapter))) {
+            if (err) *err = "Адаптер монитора не найден";
+            return false;
+        }
+        ComPtr<IDXGIOutput> out0;
+        if (FAILED(adapter->EnumOutputs(display.outputIndex, &out0)) || FAILED(out0.As(&output))) {
+            if (err) *err = "Не удалось получить DXGI output";
+            return false;
+        }
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+        D3D_FEATURE_LEVEL fl{};
+        HRESULT hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                       D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, ARRAYSIZE(levels),
+                                       D3D11_SDK_VERSION, &device, &fl, &context);
+        if (FAILED(hr)) {
+            if (err) *err = FormatStr("D3D11CreateDevice failed (0x%08X)", static_cast<unsigned>(hr));
+            return false;
+        }
+        hr = output->DuplicateOutput(device.Get(), &dupl);
+        if (FAILED(hr)) {
+            if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
+                if (err) *err = "Desktop Duplication недоступен (занят другими приложениями или заблокирован рабочий стол)";
+            } else if (hr == DXGI_ERROR_UNSUPPORTED) {
+                if (err) *err = "Desktop Duplication не поддерживается на этом адаптере";
+            } else {
+                if (err) *err = FormatStr("DuplicateOutput failed (0x%08X)", static_cast<unsigned>(hr));
+            }
+            return false;
+        }
+        DXGI_OUTDUPL_DESC dd{};
+        dupl->GetDesc(&dd);
+        width = static_cast<int>(dd.ModeDesc.Width);
+        height = static_cast<int>(dd.ModeDesc.Height);
+        format = IsSupportedFrameFormat(dd.ModeDesc.Format) ? dd.ModeDesc.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
+        return true;
+    }
+
+    void UpdateCursor(const DXGI_OUTDUPL_FRAME_INFO& fi) {
+        if (!captureCursor) {
+            cursorVisible = false;
+            return;
+        }
+        if (fi.LastMouseUpdateTime.QuadPart != 0) {
+            cursorPos = fi.PointerPosition.Position;  // relative to the top-left of the adapter output
+            cursorVisible = fi.PointerPosition.Visible != FALSE;
+        }
+        if (fi.PointerShapeBufferSize > 0) {
+            std::vector<uint8_t> buf(fi.PointerShapeBufferSize);
+            UINT required = 0;
+            DXGI_OUTDUPL_POINTER_SHAPE_INFO info{};
+            const HRESULT hr = dupl->GetFramePointerShape(static_cast<UINT>(buf.size()), buf.data(), &required, &info);
+            if (SUCCEEDED(hr) && info.Width > 0 && info.Height > 0 && info.Width <= 512 && info.Height <= 512) {
+                buf.resize(required > 0 && required <= buf.size() ? required : buf.size());
+                cursorShape = std::move(buf);
+                cursorInfo = info;
+                hasShape = true;
+                shapeDirty = true;
+            }
+        }
+    }
+
+    bool EnsureCursorPipeline(std::string* err) {
+        if (cursorPipelineTried) return cursorPipelineOk;
+        cursorPipelineTried = true;
+        cursorPipelineOk = false;
+        ComPtr<ID3DBlob> vsBlob, psBlob, errors;
+        HRESULT hr = D3DCompile(kCursorShaderSrc, std::strlen(kCursorShaderSrc), "cursor", nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vsBlob, &errors);
+        if (FAILED(hr)) {
+            if (err) *err = "Cursor VS compilation failed";
+            return false;
+        }
+        hr = D3DCompile(kCursorShaderSrc, std::strlen(kCursorShaderSrc), "cursor", nullptr, nullptr, "PSMain", "ps_5_0", 0, 0, &psBlob, &errors);
+        if (FAILED(hr)) {
+            if (err) *err = "Cursor PS compilation failed";
+            return false;
+        }
+        if (FAILED(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs)) ||
+            FAILED(device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps))) {
+            if (err) *err = "Cursor shader creation failed";
+            return false;
+        }
+        const D3D11_INPUT_ELEMENT_DESC il[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        if (FAILED(device->CreateInputLayout(il, ARRAYSIZE(il), vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &layout))) {
+            if (err) *err = "Cursor input layout creation failed";
+            return false;
+        }
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&bd, &blend))) {
+            if (err) *err = "Cursor blend state creation failed";
+            return false;
+        }
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(device->CreateSamplerState(&sd, &sampler))) {
+            if (err) *err = "Cursor sampler creation failed";
+            return false;
+        }
+        D3D11_BUFFER_DESC vbd{};
+        vbd.ByteWidth = sizeof(CursorVertex) * 4;
+        vbd.Usage = D3D11_USAGE_DYNAMIC;
+        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device->CreateBuffer(&vbd, nullptr, &vb))) {
+            if (err) *err = "Cursor vertex buffer creation failed";
+            return false;
+        }
+        cursorPipelineOk = true;
+        return true;
+    }
+
+    // Converts the DXGI pointer shape into straight-alpha BGRA pixels.
+    bool BuildCursorPixels(int& outW, int& outH) {
+        const DXGI_OUTDUPL_POINTER_SHAPE_INFO& info = cursorInfo;
+        const uint8_t* buf = cursorShape.data();
+        if (cursorShape.empty() || info.Width == 0 || info.Width > 512) return false;
+        if (info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+            outW = static_cast<int>(info.Width);
+            outH = static_cast<int>(info.Height / 2);
+            if (outH <= 0) return false;
+            const int pitch = static_cast<int>(info.Pitch);
+            if (static_cast<size_t>(pitch) * (static_cast<size_t>(outH) * 2) > cursorShape.size()) return false;
+            cursorPixels.assign(static_cast<size_t>(outW) * outH * 4, 0);
+            const uint8_t* andMask = buf;
+            const uint8_t* xorMask = buf + static_cast<size_t>(pitch) * outH;
+            for (int y = 0; y < outH; ++y) {
+                const uint8_t* andRow = andMask + static_cast<size_t>(y) * pitch;
+                const uint8_t* xorRow = xorMask + static_cast<size_t>(y) * pitch;
+                uint8_t* dst = cursorPixels.data() + static_cast<size_t>(y) * outW * 4;
+                for (int x = 0; x < outW; ++x) {
+                    const int byte = x / 8;
+                    const int bit = 7 - (x % 8);
+                    const bool a = ((andRow[byte] >> bit) & 1) != 0;
+                    const bool xr = ((xorRow[byte] >> bit) & 1) != 0;
+                    uint8_t* px = dst + x * 4;
+                    if (!a) {
+                        // Screen bit = 0: XOR 0 -> black, XOR 1 -> white.
+                        const uint8_t v = xr ? 255 : 0;
+                        px[0] = px[1] = px[2] = v;
+                        px[3] = 255;
+                    } else if (xr) {
+                        // XOR invert is approximated with opaque white (inversion cannot be expressed by alpha blending).
+                        px[0] = px[1] = px[2] = 255;
+                        px[3] = 255;
+                    } else {
+                        px[0] = px[1] = px[2] = px[3] = 0;  // transparent
+                    }
+                }
+            }
+            return true;
+        }
+        if (info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR || info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+            outW = static_cast<int>(info.Width);
+            outH = static_cast<int>(info.Height);
+            if (outH <= 0) return false;
+            const int pitch = static_cast<int>(info.Pitch);
+            if (static_cast<size_t>(pitch) * outH > cursorShape.size() || static_cast<size_t>(outW) * 4 > static_cast<size_t>(pitch)) return false;
+            cursorPixels.resize(static_cast<size_t>(outW) * outH * 4);
+            for (int y = 0; y < outH; ++y) {
+                std::memcpy(cursorPixels.data() + static_cast<size_t>(y) * outW * 4, buf + static_cast<size_t>(y) * pitch,
+                            static_cast<size_t>(outW) * 4);
+            }
+            return true;
+        }
+        return false;
+    }
+};
+
+CaptureEngine::CaptureEngine() : impl_(std::make_unique<Impl>()) {}
+CaptureEngine::~CaptureEngine() { Close(); }
+
+bool CaptureEngine::Open(int monitorIndex, bool captureCursor, std::string* err) {
+    Close();
+    Impl& d = *impl_;
+    d.monitorIndex = monitorIndex;
+    d.captureCursor = captureCursor;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        std::string lerr;
+        if (d.CreateDeviceAndDuplication(&lerr)) {
+            d.open = true;
+            SR_INFO("Capture opened: monitor %d %dx%d (display %s)", monitorIndex, d.width, d.height, WideToUtf8(d.display.deviceName).c_str());
+            return true;
+        }
+        d.ReleaseAll();
+        if (err) *err = lerr;
+        if (attempt < 2) Sleep(150);
+    }
+    return false;
+}
+
+void CaptureEngine::Close() {
+    if (impl_) impl_->ReleaseAll();
+}
+
+bool CaptureEngine::IsOpen() const { return impl_ && impl_->open; }
+ID3D11Device* CaptureEngine::Device() const { return impl_->device.Get(); }
+ID3D11DeviceContext* CaptureEngine::Context() const { return impl_->context.Get(); }
+ID3D11Texture2D* CaptureEngine::FrameTexture() const { return impl_->cleanTex.Get(); }
+DXGI_FORMAT CaptureEngine::FrameFormat() const { return impl_->format; }
+int CaptureEngine::Width() const { return impl_->width; }
+int CaptureEngine::Height() const { return impl_->height; }
+int CaptureEngine::MonitorIndex() const { return impl_->monitorIndex; }
+const DisplayInfo& CaptureEngine::Display() const { return impl_->display; }
+bool CaptureEngine::CursorVisible() const { return impl_->cursorVisible; }
+bool CaptureEngine::DeviceWasRecreated() const { return impl_->deviceRecreated; }
+
+bool CaptureEngine::TakeSizeChanged(int& newWidth, int& newHeight, DXGI_FORMAT& newFormat) {
+    if (!impl_->sizeChanged) return false;
+    impl_->sizeChanged = false;
+    newWidth = impl_->sizeChangedW;
+    newHeight = impl_->sizeChangedH;
+    newFormat = impl_->sizeChangedFormat;
+    return true;
+}
+
+int CaptureEngine::AcquireFrame(uint32_t timeoutMs, std::string* err) {
+    Impl& d = *impl_;
+    if (!d.open || !d.dupl) return kError;
+    DXGI_OUTDUPL_FRAME_INFO fi{};
+    ComPtr<IDXGIResource> resource;
+    const HRESULT hr = d.dupl->AcquireNextFrame(timeoutMs, &fi, &resource);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return kTimeout;
+    if (hr == DXGI_ERROR_ACCESS_LOST) return kAccessLost;
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return kDeviceRemoved;
+    if (FAILED(hr)) {
+        if (err) *err = FormatStr("AcquireNextFrame failed (0x%08X)", static_cast<unsigned>(hr));
+        return kError;
+    }
+    ComPtr<ID3D11Texture2D> frameTex;
+    if (FAILED(resource.As(&frameTex))) {
+        d.dupl->ReleaseFrame();
+        if (err) *err = "Acquired frame is not a D3D11 texture";
+        return kError;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    frameTex->GetDesc(&td);
+    bool needRecreate = !d.cleanTex;
+    if (!needRecreate) {
+        D3D11_TEXTURE2D_DESC cd{};
+        d.cleanTex->GetDesc(&cd);
+        needRecreate = cd.Width != td.Width || cd.Height != td.Height || cd.Format != td.Format;
+    }
+    if (needRecreate) {
+        D3D11_TEXTURE2D_DESC nd = td;
+        nd.MipLevels = 1;
+        nd.ArraySize = 1;
+        nd.Usage = D3D11_USAGE_DEFAULT;
+        nd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        nd.CPUAccessFlags = 0;
+        nd.MiscFlags = 0;
+        d.cleanTex.Reset();
+        const HRESULT chr = d.device->CreateTexture2D(&nd, nullptr, &d.cleanTex);
+        if (FAILED(chr)) {
+            d.dupl->ReleaseFrame();
+            if (err) *err = FormatStr("CreateTexture2D(clean frame) failed (0x%08X)", static_cast<unsigned>(chr));
+            return kError;
+        }
+        d.cleanDesc = nd;
+        const bool changed = static_cast<int>(td.Width) != d.width || static_cast<int>(td.Height) != d.height || td.Format != d.format;
+        d.width = static_cast<int>(td.Width);
+        d.height = static_cast<int>(td.Height);
+        d.format = td.Format;
+        if (changed) {
+            d.sizeChanged = true;
+            d.sizeChangedW = d.width;
+            d.sizeChangedH = d.height;
+            d.sizeChangedFormat = d.format;
+        }
+    }
+    d.context->CopyResource(d.cleanTex.Get(), frameTex.Get());
+    d.UpdateCursor(fi);
+    d.dupl->ReleaseFrame();
+    return kFrame;
+}
+
+bool CaptureEngine::RenderWithCursor(ID3D11Texture2D* target, std::string* err) {
+    Impl& d = *impl_;
+    if (!d.open || !d.cleanTex || !target) {
+        if (err) *err = "Capture is not open";
+        return false;
+    }
+    // Copy the clean frame into the caller's work texture, then alpha-blend the cursor on top.
+    d.context->CopyResource(target, d.cleanTex.Get());
+    if (!d.captureCursor || !d.cursorVisible || !d.hasShape) return true;
+    if (!d.EnsureCursorPipeline(err)) return false;
+    if (d.shapeDirty || d.cursorTexW <= 0) {
+        d.shapeDirty = false;
+        int cw = 0, ch = 0;
+        if (!d.BuildCursorPixels(cw, ch)) return true;  // unsupported shape: skip cursor, keep frame
+        d.cursorTexW = cw;
+        d.cursorTexH = ch;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = static_cast<UINT>(cw);
+        td.Height = static_cast<UINT>(ch);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DYNAMIC;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        d.cursorTex.Reset();
+        d.cursorSrv.Reset();
+        if (FAILED(d.device->CreateTexture2D(&td, nullptr, &d.cursorTex))) return true;
+        if (FAILED(d.device->CreateShaderResourceView(d.cursorTex.Get(), nullptr, &d.cursorSrv))) return true;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(d.context->Map(d.cursorTex.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return true;
+        for (int y = 0; y < ch; ++y) {
+            std::memcpy(static_cast<uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
+                        d.cursorPixels.data() + static_cast<size_t>(y) * cw * 4, static_cast<size_t>(cw) * 4);
+        }
+        d.context->Unmap(d.cursorTex.Get(), 0);
+    }
+    if (!d.cursorSrv) return true;
+
+    D3D11_TEXTURE2D_DESC tdesc{};
+    target->GetDesc(&tdesc);
+    if (!d.cachedRtv || d.cachedRtvTexture.Get() != target) {
+        d.cachedRtv.Reset();
+        d.cachedRtvTexture = target;
+        if (FAILED(d.device->CreateRenderTargetView(target, nullptr, &d.cachedRtv))) return true;
+    }
+
+    const float W = static_cast<float>(tdesc.Width);
+    const float H = static_cast<float>(tdesc.Height);
+    const float x0 = static_cast<float>(d.cursorPos.x - static_cast<LONG>(d.cursorInfo.HotSpot.x));
+    const float y0 = static_cast<float>(d.cursorPos.y - static_cast<LONG>(d.cursorInfo.HotSpot.y));
+    const float x1 = x0 + static_cast<float>(d.cursorTexW);
+    const float y1 = y0 + static_cast<float>(d.cursorTexH);
+    const float nx0 = x0 * 2.0f / W - 1.0f;
+    const float nx1 = x1 * 2.0f / W - 1.0f;
+    const float ny0 = 1.0f - y0 * 2.0f / H;
+    const float ny1 = 1.0f - y1 * 2.0f / H;
+    const CursorVertex verts[4] = {
+        {nx0, ny0, 0.0f, 0.0f},
+        {nx1, ny0, 1.0f, 0.0f},
+        {nx0, ny1, 0.0f, 1.0f},
+        {nx1, ny1, 1.0f, 1.0f},
+    };
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(d.context->Map(d.vb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return true;
+    std::memcpy(mapped.pData, verts, sizeof(verts));
+    d.context->Unmap(d.vb.Get(), 0);
+
+    ID3D11DeviceContext* ctx = d.context.Get();
+    D3D11_VIEWPORT vp{0.0f, 0.0f, W, H, 0.0f, 1.0f};
+    ctx->RSSetViewports(1, &vp);
+    ctx->IASetInputLayout(d.layout.Get());
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    const UINT stride = sizeof(CursorVertex);
+    const UINT offset = 0;
+    ID3D11Buffer* vb = d.vb.Get();
+    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    ctx->VSSetShader(d.vs.Get(), nullptr, 0);
+    ctx->PSSetShader(d.ps.Get(), nullptr, 0);
+    ID3D11ShaderResourceView* srv = d.cursorSrv.Get();
+    ctx->PSSetShaderResources(0, 1, &srv);
+    ID3D11SamplerState* samp = d.sampler.Get();
+    ctx->PSSetSamplers(0, 1, &samp);
+    ID3D11RenderTargetView* rtv = d.cachedRtv.Get();
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    const float blendFactor[4] = {0, 0, 0, 0};
+    ctx->OMSetBlendState(d.blend.Get(), blendFactor, 0xFFFFFFFF);
+    ctx->Draw(4, 0);
+    // Restore neutral state so other passes on this context are unaffected.
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+    ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ctx->PSSetShaderResources(0, 1, &nullSrv);
+    ID3D11Buffer* nullBuf = nullptr;
+    ctx->IASetVertexBuffers(0, 1, &nullBuf, &stride, &offset);
+    return true;
+}
+
+bool CaptureEngine::Recover(std::string* err) {
+    Impl& d = *impl_;
+    d.deviceRecreated = false;
+    const bool deviceLost = !d.device || d.device->GetDeviceRemovedReason() != S_OK;
+    if (deviceLost) {
+        SR_WARN("capture: D3D11 device lost, recreating device");
+        d.ReleaseAll();
+        std::string lerr;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            if (d.CreateDeviceAndDuplication(&lerr)) {
+                d.open = true;
+                d.deviceRecreated = true;
+                d.sizeChanged = true;
+                d.sizeChangedW = d.width;
+                d.sizeChangedH = d.height;
+                d.sizeChangedFormat = d.format;
+                return true;
+            }
+            d.ReleaseAll();
+            if (err) *err = lerr;
+            Sleep(static_cast<DWORD>(200 * (attempt + 1)));
+        }
+        return false;
+    }
+    // Access lost (display mode change, lock screen, fullscreen transition): recreate the duplication only.
+    SR_INFO("capture: access lost, recreating desktop duplication");
+    d.dupl.Reset();
+    d.cleanTex.Reset();
+    d.cachedRtv.Reset();
+    d.cachedRtvTexture.Reset();
+    std::string lerr;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        ComPtr<IDXGIOutput> out0;
+        ComPtr<IDXGIOutput1> output1;
+        if (SUCCEEDED(d.adapter->EnumOutputs(d.display.outputIndex, &out0)) && SUCCEEDED(out0.As(&output1))) {
+            const HRESULT hr = output1->DuplicateOutput(d.device.Get(), &d.dupl);
+            if (SUCCEEDED(hr)) {
+                d.output = output1;
+                DXGI_OUTDUPL_DESC dd{};
+                d.dupl->GetDesc(&dd);
+                const int nw = static_cast<int>(dd.ModeDesc.Width);
+                const int nh = static_cast<int>(dd.ModeDesc.Height);
+                const DXGI_FORMAT nf = IsSupportedFrameFormat(dd.ModeDesc.Format) ? dd.ModeDesc.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
+                if (nw != d.width || nh != d.height || nf != d.format) {
+                    d.width = nw;
+                    d.height = nh;
+                    d.format = nf;
+                    d.sizeChanged = true;
+                    d.sizeChangedW = nw;
+                    d.sizeChangedH = nh;
+                    d.sizeChangedFormat = nf;
+                }
+                return true;
+            }
+            lerr = FormatStr("DuplicateOutput failed (0x%08X)", static_cast<unsigned>(hr));
+        } else {
+            lerr = "DXGI output is temporarily unavailable";
+        }
+        Sleep(static_cast<DWORD>(100 + attempt * 50));
+    }
+    if (err) *err = lerr;
+    return false;
+}
+
+}  // namespace sr
