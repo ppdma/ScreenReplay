@@ -5,6 +5,7 @@
 #include "common/Logger.h"
 #include "encoder/GpuConverter.h"
 #include "encoder/NvEncoder.h"
+#include "media/PacketPool.h"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -215,7 +216,11 @@ struct VideoPipeline::Impl {
                         err.clear();
                         std::string aerr;
                         if (audio.Start(cfg.audio, originUs, [this](Packet&& p) {
-                                if (cb) cb(std::move(p));
+                                if (cb) {
+                                    auto pooled = PacketPool::Instance().Acquire();
+                                    *pooled = std::move(p);  // moves the AAC payload into the pooled packet
+                                    cb(std::move(pooled));
+                                }
                             }, &aerr)) {
                             audioStarted = true;
                         } else {
@@ -308,16 +313,16 @@ struct VideoPipeline::Impl {
                 continue;
             }
             const int64_t ptsUs = frameIndex * 1000000LL / cfg.fps;
-            Packet pkt;
+            auto pkt = PacketPool::Instance().Acquire();  // reuses a retained bitstream buffer (no per-frame allocation)
             const bool forceKey = keyframeRequested.exchange(false);
-            if (!encoder.Encode(texIdx, ptsUs, NowUs() - originUs, forceKey, pkt, &err)) {
+            if (!encoder.Encode(texIdx, ptsUs, NowUs() - originUs, forceKey, *pkt, &err)) {
                 SetError(L"NVENC: " + Utf8ToWide(err));
                 closeAll();
                 if (WaitInterruptible(300)) break;
                 continue;
             }
-            if (pkt.IsKeyframe()) {
-                auto extra = ExtractParameterSets(cfg.codec, pkt.data.data(), pkt.data.size());
+            if (pkt->IsKeyframe()) {
+                auto extra = ExtractParameterSets(cfg.codec, pkt->data.data(), pkt->data.size());
                 if (!extra.empty()) {
                     std::lock_guard<std::mutex> lk(mu);
                     streamInfo.extradata = std::move(extra);
@@ -325,7 +330,7 @@ struct VideoPipeline::Impl {
                 }
             }
             ++winFrames;
-            winBytes += static_cast<int64_t>(pkt.data.size());
+            winBytes += static_cast<int64_t>(pkt->data.size());
             ++totalEncoded;
             if (cb) cb(std::move(pkt));
 

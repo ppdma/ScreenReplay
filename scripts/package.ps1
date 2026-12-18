@@ -3,7 +3,7 @@
 param(
     [ValidateSet("debug", "release")]
     [string]$Config = "release",
-    [string]$Version = "0.2.0",
+    [string]$Version = "0.2.1",
     [string]$NsisDir = "",
     [switch]$SkipBuild,
     [switch]$SkipInstaller

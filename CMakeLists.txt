@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(ScreenReplay VERSION 0.2.0 LANGUAGES CXX)
+project(ScreenReplay VERSION 0.2.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -53,6 +53,7 @@ set(SR_CORE_SOURCES
     src/media/AacEncoder.cpp
     src/media/MediaMuxer.cpp
     src/media/MediaRemuxer.cpp
+    src/media/PacketPool.cpp
     src/encoder/NvEncoder.cpp
     src/encoder/GpuConverter.cpp
     src/hardware/HardwareDetector.cpp

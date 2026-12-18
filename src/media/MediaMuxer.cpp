@@ -208,7 +208,7 @@ bool MediaMuxer::Open(const MediaMuxerConfig& cfg, std::string* err) {
     return true;
 }
 
-bool MediaMuxer::Write(const Packet& p, std::string* err) {
+bool MediaMuxer::Write(const Packet& p, std::string* err, int64_t overridePtsUs, int64_t overrideDtsUs) {
     if (!impl_->opened) return false;
     if (p.track >= 8 || impl_->trackToStream[p.track] < 0) return true;  // stream not present in this file
     if (p.data.empty()) return true;
@@ -224,8 +224,8 @@ bool MediaMuxer::Write(const Packet& p, std::string* err) {
     }
     std::memcpy(pkt->data, p.data.data(), p.data.size());
     pkt->stream_index = idx;
-    pkt->pts = p.ptsUs;
-    pkt->dts = p.dtsUs;
+    pkt->pts = overridePtsUs != INT64_MIN ? overridePtsUs : p.ptsUs;
+    pkt->dts = overrideDtsUs != INT64_MIN ? overrideDtsUs : p.dtsUs;
     pkt->duration = p.durationUs;
     pkt->flags = p.IsKeyframe() ? AV_PKT_FLAG_KEY : 0;
     if (pkt->dts > pkt->pts) pkt->dts = pkt->pts;  // never negative DTS delta

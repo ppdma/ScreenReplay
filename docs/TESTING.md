@@ -1,4 +1,4 @@
-# ScreenReplay 0.2.0 — тестирование
+# ScreenReplay 0.2.1 — тестирование
 
 Документ фиксирует, **что именно было проверено** в ходе разработки 0.1.0, какими средствами и что осталось непроверенным в текущей среде. Все утверждения основаны на реальных запусках; невыполненные сценарии перечислены с причинами и воспроизводимыми инструкциями.
 
@@ -8,7 +8,7 @@ Windows 10 Pro 19045 x64 (VMware Horizon VM с пробросом GPU), Intel Co
 
 ## 2. Автоматизированные тесты
 
-### 2.1 Юнит-тесты (`sr_tests.exe` — 49 тестов, 0 ошибок)
+### 2.1 Юнит-тесты (`sr_tests.exe` — 50 тестов, 0 ошибок)
 
 Файлы: `tests/test_json_settings.cpp`, `tests/test_replay_buffer.cpp`, `tests/test_hotkeys.cpp`, `tests/test_media.cpp`, `tests/test_app.cpp`.
 
@@ -62,7 +62,7 @@ Windows 10 Pro 19045 x64 (VMware Horizon VM с пробросом GPU), Intel Co
 
 ### 2.5 Установщик и portable
 
-- `ScreenReplay-0.2.0-setup.exe /S /D=<папка>`: установка без ошибок, в папке exe, `sr_cli.exe`, DLL FFmpeg, `FFmpeg-LICENSE.txt`, `Uninstall.exe`, `portable.flag` отсутствует; установленный `ScreenReplay.exe --minimized` запускается и работает; `Uninstall.exe /S` удаляет папку, ярлык на рабочем столе и ключ автозапуска.
+- `ScreenReplay-0.2.1-setup.exe /S /D=<папка>`: установка без ошибок, в папке exe, `sr_cli.exe`, DLL FFmpeg, `FFmpeg-LICENSE.txt`, `Uninstall.exe`, `portable.flag` отсутствует; установленный `ScreenReplay.exe --minimized` запускается и работает; `Uninstall.exe /S` удаляет папку, ярлык на рабочем столе и ключ автозапуска.
 - Portable zip: распаковка в отдельную папку и запуск `ScreenReplay.exe --minimized` проверены в финальной сборке: рядом с exe создаются `data\logs\screenreplay.log` (портативный режим по `portable.flag`), процесс работает; после установки через setup EXE в папке присутствует `docs\USER_GUIDE.md`, а `portable.flag` отсутствует (данные идут в `%LOCALAPPDATA%`).
 
 ### 2.6 Производительность

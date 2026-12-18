@@ -48,6 +48,8 @@ public:
     RecordingSession& operator=(const RecordingSession&) = delete;
 
     bool Start(const RecordingSessionConfig& cfg, FinalizedCallback onFinalized, std::string* err = nullptr);
+    // The shared_ptr overload lets the replay buffer and the recording queue share one encoded packet.
+    void Enqueue(std::shared_ptr<const Packet> p);
     void Enqueue(Packet&& p);
     void Stop();
     bool IsActive() const;

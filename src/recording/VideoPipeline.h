@@ -53,7 +53,8 @@ struct PipelineStats {
 
 class VideoPipeline {
 public:
-    using PacketCallback = std::function<void(Packet&&)>;
+    // Packets are pooled (shared_ptr) so video and audio sinks share the encoded payload without copies.
+    using PacketCallback = std::function<void(std::shared_ptr<Packet>)>;
 
     VideoPipeline();
     ~VideoPipeline();

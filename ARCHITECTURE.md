@@ -1,6 +1,6 @@
 # ScreenReplay — Архитектура
 
-Версия 0.2.0. Ядро записи не зависит от интерфейса: `AppCore` собирает движки и предоставляет потокобезопасный фасад, UI (Win32 + Direct2D) и CLI (`sr_cli`) используют один и тот же `ScreenReplayCore`.
+Версия 0.2.1. Ядро записи не зависит от интерфейса: `AppCore` собирает движки и предоставляет потокобезопасный фасад, UI (Win32 + Direct2D) и CLI (`sr_cli`) используют один и тот же `ScreenReplayCore`.
 
 ## 1. Общая схема
 
@@ -43,6 +43,7 @@
 | NvEncoder | `src/encoder/NvEncoder.*` | динамическая загрузка `nvEncodeAPI64.dll` (API 12.0), выбор кодека по фактическим GUID, пресет через `nvEncGetEncodePresetConfigEx`, RC (CBR/VBR/CQP), GOP, повтор SPS/PPS, регистрация D3D11-текстур (`nvEncRegisterResource`) один раз, кодирование без ожидания (`nvEncLockBitstream` блокирует поток) |
 | VideoPipeline | `src/recording/VideoPipeline.*` | один поток: инициализация цепочки, ожидание первого кадра, CFR-пейсинг (дедлайн-цикл, `AcquireNextFrame` с таймаутом до дедлайна), дубликаты кадров, пропуск при отставании, восстановление цепочки, статистика (FPS, битрейт, пропуски), извлечение extradata из ключевых кадров |
 | AudioEngine | `src/audio/AudioEngine.*` | один аудио-поток: WASAPI shared mode + event callbacks, loopback/mic/process-loopback, `swr` → 48 кГц стерео float, громкость, PTT/мьют, AAC-энкодер на источник, IMMNotificationClient → перезапуск источников, уровни dBFS |
+| PacketPool | `src/media/PacketPool.*` | пул переиспользуемых `Packet` (shared_ptr с кастомным deleter): объект и ёмкость `data` возвращаются в пул при освобождении последней ссылки; лимиты по умолчанию 64 объекта / 64 МБ; статистика (acquire/reused/released/dropped). Видео‑пакет создаётся из пула в `VideoPipeline` до `NvEncoder::Encode`, аудио‑пакет заворачивается в пул в колбэке `AudioEngine`. `ReplayBuffer::Push(shared_ptr<const Packet>)` и `RecordingSession::Enqueue(shared_ptr<const Packet>)` делят один пакет без копирования; writer читает его как read-only и передаёт ребейзнутые PTS/DTS в `MediaMuxer::Write(pkt, err, pts, dts)`. |
 | AacEncoder | `src/media/AacEncoder.*` | AAC-LC (FFmpeg), выравнивание в кадры 1024 сэмпла, обработка разрывов (паддинг хвоста), удаление отрицательного priming-пакета, PTS в микросекундах |
 | MediaMuxer | `src/media/MediaMuxer.*` | FFmpeg libavformat: MP4 (fragmented для live / faststart для финальных) и MKV; видеопоток + до 3 аудио-AAC; Annex‑B H.264/HEVC и OBU AV1; `AVFMT_FLAG_FLUSH_PACKETS` |
 | MediaRemuxer | `src/media/MediaRemuxer.*` | remux без перекодирования (финализация/восстановление), обрезка по ключевым кадрам, probe, миниатюры (libswscale → BMP) |
@@ -128,6 +129,6 @@
 ## 10. Тестируемость
 
 - Ядро не зависит от Win32-окна (кроме `HotkeyManager`/`AppCore`, которые тестируются на скрытом message-only окне).
-- Юнит-тесты (`tests/test_*.cpp`, 49 тестов) покрывают JSON/настройки, ReplayBuffer (RAM, SSD, выравнивание по keyframe, вытеснение, снимки при вытеснении/очистке, сегменты), хоткеи, AAC/муксер/ремюксер/обрезку/миниатюры (включая реальные H.264/AAC клипы, сгенерированные ffmpeg CLI), триггеры (внешнее событие, громкость с гистерезисом, горячие клавиши, журнал), галерею, квоты, восстановление, AppCore (валидация хоткеев и откат, персистентность, mute-хоткей).
+- Юнит-тесты (`tests/test_*.cpp`, 50 тестов) покрывают JSON/настройки, ReplayBuffer (RAM, SSD, выравнивание по keyframe, вытеснение, снимки при вытеснении/очистке, сегменты), хоткеи, AAC/муксер/ремюксер/обрезку/миниатюры (включая реальные H.264/AAC клипы, сгенерированные ffmpeg CLI), триггеры (внешнее событие, громкость с гистерезисом, горячие клавиши, журнал), галерею, квоты, восстановление, AppCore (валидация хоткеев и откат, персистентность, mute-хоткей).
 - Интеграционные сценарии (`scripts/integration-test.ps1`) работают через `sr_cli` на реальном NVENC.
 - Производительный сценарий (`scripts/perf-bench.ps1`) воспроизводит замеры из docs/PERFORMANCE.md.

@@ -4,6 +4,8 @@
 #include "media/MediaTypes.h"
 #include "media/Packet.h"
 
+#include <climits>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,7 +29,8 @@ public:
     MediaMuxer& operator=(const MediaMuxer&) = delete;
 
     bool Open(const MediaMuxerConfig& cfg, std::string* err = nullptr);
-    bool Write(const Packet& p, std::string* err = nullptr);
+    // overridePtsUs/overrideDtsUs (when != INT64_MIN) replace the packet timestamps without copying the payload.
+    bool Write(const Packet& p, std::string* err = nullptr, int64_t overridePtsUs = INT64_MIN, int64_t overrideDtsUs = INT64_MIN);
     bool Finish(std::string* err = nullptr);
     void Abort();
 

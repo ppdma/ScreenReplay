@@ -5,6 +5,7 @@
 #include "common/Logger.h"
 #include "media/MediaMuxer.h"
 #include "media/MediaRemuxer.h"
+#include "media/PacketPool.h"
 #include "recording/RecordingSession.h"
 #include "storage/StorageManager.h"
 
@@ -165,7 +166,7 @@ struct RecordingManager::Impl {
         VideoPipelineConfig pc = BuildPipelineConfig(s);
         ConfigureReplayBuffer(s, true);
         std::string lerr;
-        if (!pipeline.Start(pc, [this](Packet&& p) { OnPipelinePacket(std::move(p)); }, &lerr)) {
+        if (!pipeline.Start(pc, [this](std::shared_ptr<Packet> p) { OnPipelinePacket(std::move(p)); }, &lerr)) {
             if (err) *err = lerr;
             return false;
         }
@@ -173,18 +174,13 @@ struct RecordingManager::Impl {
         return true;
     }
 
-    void OnPipelinePacket(Packet&& p) {
+    void OnPipelinePacket(std::shared_ptr<Packet> p) {
+        if (!p) return;
         std::lock_guard<std::mutex> lk(sinksMu);
         const bool re = replayEnabled.load(std::memory_order_relaxed);
         RecordingSession* s = session.get();
-        if (re && s) {
-            replay.Push(Packet(p));
-            s->Enqueue(std::move(p));
-        } else if (re) {
-            replay.Push(std::move(p));
-        } else if (s) {
-            s->Enqueue(std::move(p));
-        }
+        if (re) replay.Push(p);                // RAM ring stores the shared packet, SSD ring serializes it
+        if (s) s->Enqueue(std::move(p));       // writer shares the same packet if replay also holds it
     }
 
     void OnSessionFinalized(const std::wstring& path, bool ok, const std::wstring& message) {

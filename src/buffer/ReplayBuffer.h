@@ -70,6 +70,9 @@ public:
     void Clear();
 
     // Append a packet. Evicts outdated data; never grows unbounded.
+    // The shared_ptr overload stores the packet in RAM mode without copying its payload;
+    // the same packet may be shared with the recording session.
+    void Push(std::shared_ptr<const Packet> p);
     void Push(Packet&& p);
 
     // Select keyframe-aligned packets for the last windowUs ending at endPtsUs (<0 = newest).

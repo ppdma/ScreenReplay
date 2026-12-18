@@ -155,7 +155,12 @@ void ReplayBuffer::RollSegmentLocked() {
 }
 
 void ReplayBuffer::Push(Packet&& p) {
-    if (p.data.empty()) return;
+    Push(std::make_shared<Packet>(std::move(p)));
+}
+
+void ReplayBuffer::Push(std::shared_ptr<const Packet> pkt) {
+    if (!pkt || pkt->data.empty()) return;
+    const Packet& p = *pkt;
     std::lock_guard<std::mutex> lk(mu_);
 
     StoredPacket sp;
@@ -168,9 +173,7 @@ void ReplayBuffer::Push(Packet&& p) {
     sp.size = static_cast<uint32_t>(p.data.size());
 
     if (mode_ == ReplayStorageMode::Ram) {
-        auto ptr = std::make_shared<Packet>(std::move(p));
-        sp.ram = ptr;
-        sp.size = static_cast<uint32_t>(ptr->data.size());
+        sp.ram = std::move(pkt);  // shared, no payload copy
         entries_.push_back(std::move(sp));
     } else {
         if (!current_) {

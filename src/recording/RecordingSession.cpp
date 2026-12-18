@@ -33,7 +33,7 @@ struct RecordingSession::Impl {
     std::thread worker;
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<Packet> queue;
+    std::deque<std::shared_ptr<const Packet>> queue;
     bool stop = false;
     bool dropUntilKey = false;
     std::atomic<bool> active{false};
@@ -133,7 +133,7 @@ struct RecordingSession::Impl {
         };
 
         for (;;) {
-            Packet p;
+            std::shared_ptr<const Packet> pkt;
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [this] { return !queue.empty() || stop; });
@@ -141,9 +141,11 @@ struct RecordingSession::Impl {
                     if (stop) break;
                     continue;
                 }
-                p = std::move(queue.front());
+                pkt = std::move(queue.front());
                 queue.pop_front();
             }
+            if (!pkt) continue;
+            const Packet& p = *pkt;  // shared and read-only: timestamps are rebased via Write() overrides
             if (!partOpen) {
                 if (!(p.IsVideo() && p.IsKeyframe())) continue;
                 if (!openPart(p)) continue;
@@ -153,15 +155,17 @@ struct RecordingSession::Impl {
                 ++partIndex;
                 if (!openPart(p)) continue;
             }
-            if (p.ptsUs < partStartPtsUs) {
-                if (partStartPtsUs - p.ptsUs > 100000) continue;  // audio from before the keyframe: skip
-                p.ptsUs = partStartPtsUs;
-                p.dtsUs = partStartPtsUs;
+            int64_t ptsUs = p.ptsUs;
+            int64_t dtsUs = p.dtsUs;
+            if (ptsUs < partStartPtsUs) {
+                if (partStartPtsUs - ptsUs > 100000) continue;  // audio from before the keyframe: skip
+                ptsUs = partStartPtsUs;
+                dtsUs = partStartPtsUs;
             }
-            p.ptsUs -= partStartPtsUs;
-            p.dtsUs -= partStartPtsUs;
+            ptsUs -= partStartPtsUs;
+            dtsUs -= partStartPtsUs;
             std::string werr;
-            if (!muxer.Write(p, &werr)) {
+            if (!muxer.Write(p, &werr, ptsUs, dtsUs)) {
                 writeErrors.fetch_add(1);
                 if (writeErrors.load() <= 3) SR_WARN("recording: write failed: %s", werr.c_str());
             } else {
@@ -211,7 +215,13 @@ bool RecordingSession::Start(const RecordingSessionConfig& cfg, FinalizedCallbac
 }
 
 void RecordingSession::Enqueue(Packet&& p) {
+    Enqueue(std::make_shared<Packet>(std::move(p)));
+}
+
+void RecordingSession::Enqueue(std::shared_ptr<const Packet> pkt) {
     Impl& d = *impl_;
+    if (!pkt) return;
+    const Packet& p = *pkt;
     if (!d.active.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lk(d.mu);
     if (!d.active.load(std::memory_order_relaxed)) return;
@@ -231,7 +241,7 @@ void RecordingSession::Enqueue(Packet&& p) {
         return;
     }
     d.bytesEnqueued.fetch_add(p.data.size(), std::memory_order_relaxed);
-    d.queue.push_back(std::move(p));
+    d.queue.push_back(std::move(pkt));
     d.cv.notify_one();
 }
 

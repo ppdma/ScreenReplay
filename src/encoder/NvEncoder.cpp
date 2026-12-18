@@ -498,9 +498,10 @@ bool NvEncoder::Encode(int inputIndex, int64_t ptsUs, int64_t wallUs, bool force
     }
 
     const bool key = d.firstFrame || forceKeyframe || lock.pictureType == NV_ENC_PIC_TYPE_IDR || lock.pictureType == NV_ENC_PIC_TYPE_I;
-    out = Packet{};
+    // Do not reset the whole Packet here: out.data may be a pooled buffer with retained capacity.
     out.track = kTrackVideo;
     out.flags = key ? kPacketFlagKeyframe : 0;
+    out.reserved = 0;
     out.ptsUs = ptsUs;
     out.dtsUs = ptsUs;
     out.durationUs = static_cast<int64_t>(1000000 / std::max(1, d.cfg.fps));

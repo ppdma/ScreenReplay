@@ -4,6 +4,7 @@
 #include "media/AacEncoder.h"
 #include "media/MediaMuxer.h"
 #include "media/MediaRemuxer.h"
+#include "media/PacketPool.h"
 #include "media/MediaTypes.h"
 
 #include <cmath>
@@ -458,4 +459,60 @@ TEST_CASE(media_unknown_tracks_are_ignored) {
     p.track = 200;  // out of range track id -> ignored
     CHECK(mux.Write(p, &err));
     CHECK(mux.Finish(&err));
+}
+
+TEST_CASE(packet_pool_reuses_buffers_and_respects_limits) {
+    PacketPool& pool = PacketPool::Instance();
+    pool.Clear();
+    pool.Configure(4, 2 * 1024 * 1024);
+    const PacketPoolStats before = pool.Stats();
+    {
+        auto p = pool.Acquire();
+        CHECK(p != nullptr);
+        CHECK(p->data.empty());
+        CHECK_EQ(p->track, kTrackVideo);
+        p->data.resize(100000);
+        std::fill(p->data.begin(), p->data.end(), static_cast<uint8_t>(0x5A));
+        std::weak_ptr<Packet> weak = p;
+        {
+            auto copy = p;
+            p.reset();
+            CHECK(!weak.expired());  // shared ownership keeps the packet alive
+            copy.reset();
+        }
+        CHECK(weak.expired());  // last owner released it back to the pool
+    }
+    const PacketPoolStats s1 = pool.Stats();
+    CHECK_EQ(s1.released - before.released, static_cast<uint64_t>(1));
+    CHECK_EQ(s1.acquired - before.acquired, static_cast<uint64_t>(1));
+    CHECK_EQ(s1.pooled, static_cast<size_t>(1));
+    CHECK(s1.retainedBytes >= 100000);
+    {
+        auto q = pool.Acquire();
+        CHECK_EQ(pool.Stats().reused - before.reused, static_cast<uint64_t>(1));
+        CHECK(q->data.empty());
+        CHECK(q->data.capacity() >= 100000);  // capacity retained, no new allocation needed
+    }
+    // Buffers larger than the retained-bytes limit are dropped instead of cached.
+    pool.Clear();
+    pool.Configure(2, 1024);
+    {
+        auto big = pool.Acquire();
+        big->data.resize(4096);
+    }
+    CHECK_EQ(pool.Stats().pooled, static_cast<size_t>(0));
+    CHECK_EQ(pool.Stats().dropped, static_cast<uint64_t>(1));
+    // The pool never keeps more than maxPooledPackets objects.
+    pool.Configure(2, 1024 * 1024);
+    {
+        auto a = pool.Acquire();
+        auto b = pool.Acquire();
+        auto c = pool.Acquire();
+        a->data.resize(64);
+        b->data.resize(64);
+        c->data.resize(64);
+    }
+    CHECK_EQ(pool.Stats().pooled, static_cast<size_t>(2));
+    pool.Clear();
+    pool.Configure(64, 64ULL * 1024 * 1024);
 }
