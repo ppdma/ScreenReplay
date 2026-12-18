@@ -65,6 +65,7 @@ set(SR_CORE_SOURCES
     src/storage/Screenshot.cpp
     src/perf/PerformanceMonitor.cpp
     src/triggers/EventTriggerEngine.cpp
+    src/triggers/ProcessWatcher.cpp
     src/gallery/GalleryManager.cpp
     src/app/AppCore.cpp
 )

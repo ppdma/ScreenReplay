@@ -4,11 +4,14 @@
 #include "common/Common.h"
 #include "common/Logger.h"
 #include "storage/StorageManager.h"
+#include "triggers/ProcessWatcher.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
+#include <set>
 
 namespace sr::ui {
 
@@ -20,6 +23,9 @@ void App::SyncTextBuffersFromSettings() {
     editWatchPattern_ = Utf8ToWide(s_.triggers.watchPattern);
     editCustomTriggers_.clear();
     for (const auto& c : s_.triggers.customHotkeys) editCustomTriggers_.push_back({Utf8ToWide(c.name), Utf8ToWide(c.hotkey)});
+    editAutoRules_.clear();
+    for (const auto& r : s_.autoRules) editAutoRules_.push_back(Utf8ToWide(r.process));
+    editNewAutoRule_.clear();
 }
 
 void App::CommitTextBuffers() {
@@ -33,6 +39,9 @@ void App::CommitTextBuffers() {
         s_.triggers.customHotkeys[i].name = WideToUtf8(editCustomTriggers_[i].first);
         if (Trim(s_.triggers.customHotkeys[i].name).empty()) s_.triggers.customHotkeys[i].name = "Момент";
         s_.triggers.customHotkeys[i].hotkey = WideToUtf8(editCustomTriggers_[i].second);
+    }
+    for (size_t i = 0; i < s_.autoRules.size() && i < editAutoRules_.size(); ++i) {
+        s_.autoRules[i].process = Trim(WideToUtf8(editAutoRules_[i]));
     }
 }
 
@@ -49,7 +58,170 @@ std::wstring FormatClock(double seconds) {
     return FormatStrW(L"%02d:%02d", total / 60, total % 60);
 }
 
+struct WindowProcess {
+    std::string exe;     // lower-case executable name with .exe
+    std::wstring title;  // first visible window title
+};
+
+// Collects distinct processes that own visible top-level windows (for the "add from running apps" picker).
+std::vector<WindowProcess> ListWindowProcesses() {
+    struct Collector {
+        std::vector<WindowProcess> items;
+        std::set<std::string> seen;
+    } col;
+    EnumWindows(
+        [](HWND h, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Collector*>(lp);
+            if (!IsWindowVisible(h)) return TRUE;
+            wchar_t title[256]{};
+            if (GetWindowTextW(h, title, 256) == 0) return TRUE;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            if (!pid) return TRUE;
+            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (!proc) return TRUE;
+            wchar_t path[MAX_PATH * 2]{};
+            DWORD size = _countof(path);
+            std::string exe;
+            if (QueryFullProcessImageNameW(proc, 0, path, &size)) {
+                exe = ToLowerAscii(WideToUtf8(FileNameOf(std::wstring(path, size))));
+            }
+            CloseHandle(proc);
+            if (exe.empty() || exe == "screenreplay.exe" || exe == "explorer.exe" || exe == "applicationframehost.exe" || exe == "textinputhost.exe")
+                return TRUE;
+            if (c->seen.insert(exe).second) c->items.push_back({exe, title});
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&col));
+    std::sort(col.items.begin(), col.items.end(), [](const WindowProcess& a, const WindowProcess& b) { return _wcsicmp(a.title.c_str(), b.title.c_str()) < 0; });
+    if (col.items.size() > 18) col.items.resize(18);
+    return col.items;
+}
+
 }  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// Auto-start rules
+
+void App::DrawAutoStartPage(float x, float y, float w) {
+    PageHeader(x, y, w, L"Автозапуск приложений", L"Автоматическое включение мгновенных повторов, когда запущена выбранная игра или программа");
+    bool changed = false;
+    std::vector<int> removeRules;
+    const float inner = w - 40.0f;
+
+    // Info / current status panel.
+    {
+        const float ph = 172.0f;
+        ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
+        ui_->Text(x + 20, y + 12, inner, 20, L"Как это работает", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
+        ui_->Text(x + 20, y + 40, inner, 92,
+                  L"Когда процесс из списка запущен, ScreenReplay автоматически включает мгновенные повторы — сохраняйте моменты клавишей " +
+                      Utf8ToWide(s_.hotkeys.saveReplay) +
+                      L". После завершения процесса автоматика выключает буфер, но только если включала его сама: если вы включили или выключили "
+                      L"повторы вручную, ваше решение имеет приоритет до завершения процесса. Процессы проверяются по списку Windows (Toolhelp32) "
+                      L"раз в 2 секунды и только при наличии включённых правил; без внедрения в игру и без чтения её памяти.",
+                  12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        const auto active = core_.ActiveAutoProcesses();
+        std::wstring act = L"Сейчас по правилам запущено: ";
+        if (active.empty()) {
+            act += L"ничего";
+        } else {
+            for (size_t i = 0; i < active.size(); ++i) {
+                if (i) act += L", ";
+                act += Utf8ToWide(active[i]);
+            }
+        }
+        act += state_.replayEnabled ? L" · буфер повторов включён" : L" · буфер повторов выключен";
+        ui_->Text(x + 20, y + 138, inner, 22, act, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, active.empty() ? kTextMuted : kSuccess);
+        y += ph + 16.0f;
+    }
+
+    // Rules list panel.
+    {
+        const float rowH = 52.0f;
+        const float emptyGap = s_.autoRules.empty() ? 26.0f : 0.0f;
+        const float ph = 76.0f + rowH * static_cast<float>(s_.autoRules.size()) + emptyGap + 116.0f;
+        ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
+        ui_->Text(x + 20, y + 12, inner, 20, L"Правила", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
+        if (s_.autoRules.empty()) {
+            ui_->Text(x + 20, y + 44, inner, 24, L"Правил пока нет — добавьте игру или приложение ниже.", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted);
+        }
+        for (size_t i = 0; i < s_.autoRules.size(); ++i) {
+            const float ry = y + 44.0f + rowH * static_cast<float>(i);
+            AppAutoRule& r = s_.autoRules[i];
+            if (i < editAutoRules_.size()) {
+                if (ui_->Edit(4200 + static_cast<int>(i) * 10, x + 20, ry, 240, L"Процесс (имя .exe)", editAutoRules_[i], L"Cyberpunk2077.exe")) changed = true;
+            }
+            if (ui_->Toggle(4201 + static_cast<int>(i) * 10, x + 272, ry + 14, 160, L"Повторы", L"", r.enableReplay)) {
+                r.enableReplay = !r.enableReplay;
+                changed = true;
+            }
+            if (ui_->Toggle(4202 + static_cast<int>(i) * 10, x + 440, ry + 14, 150, L"Запись", L"", r.startRecording)) {
+                r.startRecording = !r.startRecording;
+                changed = true;
+            }
+            if (ui_->Toggle(4203 + static_cast<int>(i) * 10, x + 598, ry + 14, 150, L"Включено", L"", r.enabled)) {
+                r.enabled = !r.enabled;
+                changed = true;
+            }
+            if (ui_->Button(7800 + static_cast<int>(i), x + w - 140, ry + 12, 120, 32, L"Удалить", ButtonStyle::Secondary)) removeRules.push_back(static_cast<int>(i));
+        }
+        // Add controls.
+        const float ay = y + 56.0f + rowH * static_cast<float>(s_.autoRules.size()) + emptyGap;
+        ui_->Edit(3900, x + 20, ay, 300, L"Добавить процесс вручную (имя .exe)", editNewAutoRule_, L"Cyberpunk2077.exe");
+        if (ui_->Button(7810, x + 332, ay + 20, 160, 32, L"Добавить правило", ButtonStyle::Primary)) {
+            // The edit field may still have keyboard focus: take its current text and close editing so the
+            // field is not repopulated after the rule is added.
+            if (uiState_.activeEdit == 3900) {
+                editNewAutoRule_ = uiState_.editBuffer;
+                uiState_.activeEdit = -1;
+                uiState_.editTarget = nullptr;
+            }
+            const std::wstring proc = Utf8ToWide(Trim(WideToUtf8(editNewAutoRule_)));
+            if (!proc.empty()) {
+                AppAutoRule r;
+                r.process = WideToUtf8(proc);
+                r.enableReplay = true;
+                r.startRecording = false;
+                r.enabled = true;
+                s_.autoRules.push_back(r);
+                SyncTextBuffersFromSettings();
+                changed = true;
+            }
+        }
+        // Picker from running windowed applications.
+        const auto running = ListWindowProcesses();
+        std::vector<std::wstring> opts;
+        opts.push_back(L"— выберите запущенное приложение —");
+        for (const auto& wp : running) opts.push_back(Utf8ToWide(wp.exe) + L"  ·  " + wp.title);
+        const float ay2 = ay + 58.0f;
+        const int sel = ui_->Combo(2900, x + 20, ay2, 464, L"…или добавить из запущенных приложений с окном", opts, 0);
+        if (sel > 0 && sel <= static_cast<int>(running.size())) {
+            AppAutoRule r;
+            r.process = running[static_cast<size_t>(sel - 1)].exe;
+            r.enableReplay = true;
+            r.startRecording = false;
+            r.enabled = true;
+            s_.autoRules.push_back(r);
+            SyncTextBuffersFromSettings();
+            changed = true;
+        }
+        ui_->Text(x + 500, ay2 + 18, w - 520, 56,
+                  L"Проверка идёт по имени процесса: указывайте .exe самой игры (лаунчеры Steam/Epic не нужны). Если запущено несколько правил, "
+                  L"буфер выключится только после завершения последнего.",
+                  11.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        y += ph + 16.0f;
+    }
+    if (!removeRules.empty()) {
+        for (auto it = removeRules.rbegin(); it != removeRules.rend(); ++it) {
+            if (*it >= 0 && *it < static_cast<int>(s_.autoRules.size())) s_.autoRules.erase(s_.autoRules.begin() + *it);
+        }
+        SyncTextBuffersFromSettings();
+        changed = true;
+    }
+    Track(y);
+    if (changed) ApplyCurrentSettings();
+}
 
 // ---------------------------------------------------------------------------------------------
 // Gallery
@@ -172,7 +344,9 @@ void App::DrawGalleryPage(float x, float y, float w) {
             dy += 48;
             ui_->Edit(3100, ix, dy, iw - 150, L"Новое имя файла (без расширения)", galleryRename_, L"имя");
             if (ui_->Button(7413, ix + iw - 140, dy + 20, 140, 32, L"Переименовать", ButtonStyle::Secondary)) {
+                if (uiState_.activeEdit == 3100) galleryRename_ = uiState_.editBuffer;
                 uiState_.activeEdit = -1;
+                uiState_.editTarget = nullptr;
                 std::wstring newPath, err;
                 if (core_.Gallery().Rename(it.path, galleryRename_, &newPath, &err)) {
                     SetStatus(L"Переименовано: " + FileNameOf(newPath), false);
@@ -189,8 +363,10 @@ void App::DrawGalleryPage(float x, float y, float w) {
             ui_->Edit(3101, ix, dy, ew, L"Начало, с", galleryTrimStart_, L"0");
             ui_->Edit(3102, ix + ew + 12, dy, ew, L"Конец, с", galleryTrimEnd_, L"10");
             if (ui_->Button(7414, ix + (ew + 12) * 2, dy + 20, iw - (ew + 12) * 2, 32, L"Обрезать", ButtonStyle::Secondary)) {
+                if (uiState_.activeEdit == 3101) galleryTrimStart_ = uiState_.editBuffer;
+                if (uiState_.activeEdit == 3102) galleryTrimEnd_ = uiState_.editBuffer;
                 uiState_.activeEdit = -1;
-                if (uiState_.activeEdit != -1) uiState_.activeEdit = -1;
+                uiState_.editTarget = nullptr;
                 const double start = std::atof(WideToUtf8(galleryTrimStart_).c_str());
                 const double end = std::atof(WideToUtf8(galleryTrimEnd_).c_str());
                 std::wstring outPath, err;

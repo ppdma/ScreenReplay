@@ -61,8 +61,12 @@ public:
     const HardwareInfo& Hardware();
     const std::vector<DisplayInfo>& Displays();
     const std::vector<AudioDeviceInfo>& AudioDevices();
+    // Normalized process names that currently match an enabled auto-start rule.
+    std::vector<std::string> ActiveAutoProcesses() const;
 
 private:
+    // Actual replay toggle; autoReason non-empty when triggered by an auto-start rule.
+    void ApplyReplayEnabled(bool on, const std::wstring& autoReason);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

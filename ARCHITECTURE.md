@@ -49,14 +49,15 @@
 | ReplayBuffer | `src/buffer/*` | кольцевой буфер `StoredPacket` (общие `shared_ptr` на пакеты или сегменты), вытеснение по PTS с запасом 3 с, сегменты SSD по 8 МБ (мягкий) / 48 МБ (жёсткий), выбор ключевого кадра ≤ целевого времени, удержание сегментов снимками |
 | RecordingSession | `src/recording/RecordingSession.*` | writer-поток, ограниченная очередь (drop до следующего keyframe), ленивое открытие муксера на первом keyframe, ребейз PTS, сплит по keyframe, финализация (MP4: fragmented→faststart remux; MKV: rename), восстановление `.srpart.*` |
 | RecordingManager | `src/recording/RecordingManager.*` | состояние (запись/повторы), жизненный цикл pipeline, конфигурация ReplayBuffer (auto RAM/SSD), фан-аут пакетов, очередь save-заданий с отложенным пост-окном, синхронное сохранение, применение настроек (немедленно/отложенно во время записи) |
+| ProcessWatcher | `src/triggers/ProcessWatcher.*` | правила автозапуска (`AppAutoRule`): снимки процессов Toolhelp32 по waitable timer (2 с) только при наличии включённых правил; события `started`/`ended` для процесса правила; нормализация имён (`game` → `game.exe`, нижний регистр); без внедрения в процессы |
 | EventTriggerEngine | `src/triggers/*` | интервальный waitable timer, громкость (гистерезис/пауза), внешнее событие `Local\ScreenReplay.Trigger.<name>`, наблюдатель журнала (`ReadDirectoryChangesW` + `FILE_NOTIFY_INFORMATION` + чтение хвоста), пользовательские горячие клавиши |
 | HotkeyManager | `src/hotkeys/*` | парсинг/канонизация комбинаций, `RegisterHotKey` на скрытом окне, проверка конфликтов (внутренние + пробная регистрация), PTT через `WH_KEYBOARD_LL` только для чтения назначенной клавиши |
 | PerformanceMonitor | `src/perf/*` | `GetSystemTimes`, `GetProcessTimes`, `GetProcessMemoryInfo`, `GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`, PDH `\GPU Engine(*)\Utilization Percentage` для процесса (engtype VideoEncode / все движки); pull-модель |
 | StorageManager | `src/storage/StorageManager.*` | папки сохранения (игры), имена, список видео, лимит диска и удаление старых, санитизация имён, определение активного процесса |
 | Screenshot | `src/storage/Screenshot.*` | BitBlt основного монитора → PNG через WIC |
 | GalleryManager | `src/gallery/*` | список записей с JSON-кэшем метаданных, сортировки, миниатюры по запросу, обрезка, переименование, удаление, открытие в проводнике/плеере |
-| AppCore | `src/app/AppCore.*` | инициализация (лог, настройки, железо, восстановление), регистрация/валидация хоткеев с откатом, действия, нотификации, связь триггеров с сохранением повторов |
-| UI | `src/ui/*` | окно, Direct2D-рендер, immediate-mode виджеты (`Ui`), 11 страниц, трей, автозапуск, единый экземпляр, DPI-awareness, скрытие окна в трей с остановкой таймера |
+| AppCore | `src/app/AppCore.*` | инициализация (лог, настройки, железо, восстановление), регистрация/валидация хоткеев с откатом, действия, нотификации, связь триггеров с сохранением повторов, автомат автозапуска по правилам процессов (owned/suppressed) |
+| UI | `src/ui/*` | окно, Direct2D-рендер, immediate-mode виджеты (`Ui`), 12 страниц, трей, автозапуск, единый экземпляр, DPI-awareness, скрытие окна в трей с остановкой таймера |
 | CLI | `src/tools/SrCli.cpp` | `info`, `record`, `replay`, `probe`, `screenshot`, `recover`, `idle` для тестов и диагностики |
 
 ## 3. Потоки и синхронизация
@@ -107,6 +108,12 @@
 
 `Settings` (JSON в `%LOCALAPPDATA%\ScreenReplay\settings.json`, в портативном режиме — `<exe>\data\settings.json`): general, video, audio, replay, recording, triggers, hotkeys, performance. При загрузке значения clamp’ятся; неизвестные кодеки/контейнеры/режимы заменяются безопасными значениями. Сохранение атомарное (`.tmp` + `MoveFileEx(REPLACE_EXISTING|WRITE_THROUGH)`). `AppCore::ApplySettings` сначала валидирует/регистрирует хоткеи (при ошибке — откат), затем сохраняет настройки и применяет их к `RecordingManager`/`EventTriggerEngine`/`GalleryManager`/`PerformanceMonitor`. Во время активной записи несовместимые с текущим потоком изменения откладываются до её остановки (`pipelineNeedsRestart`), несовместимые с записью переключатели (mute, PTT, длительность буфера при том же режиме) применяются сразу.
 
+### Автозапуск приложений (правила процессов)
+
+`AppAutoRule{process, enableReplay, startRecording, enabled}` хранятся в `settings.autoRules`. `ProcessWatcher` нормализует имя процесса (`game` → `game.exe`, нижний регистр, без пути), оставляет первое включённое правило на процесс и держит waitable timer с периодом 2 с только пока набор правил не пуст (без правил поток ждёт события и не потребляет CPU). На каждом тике снимается список процессов (Toolhelp32) и вычисляется разница с предыдущим активным набором: `started`/`ended` для процесса правила. При `ApplyRules` процессы, выпавшие из правил, сразу получают `ended`.
+
+`AppCore` ведёт автомат владения: `autoReplayRules` (активные процессы), `autoReplayOwned` (буфер включён автоматикой и пользователь его не трогал), `autoReplaySuppressed` (пользователь выключил буфер вручную во время игры). Старт процесса: при `!suppressed && !owned && !IsReplayEnabled()` → `ApplyReplayEnabled(true, process)` и `owned = true`. Выход: когда набор активных процессов пуст — `ApplyReplayEnabled(false, process)`, только если `owned`; флаги сбрасываются. Публичный `SetReplayEnabled` (UI/хоткей/трей) выставляет приоритет пользователя: включение → `owned = false, suppressed = false`; выключение при активных правилах → `suppressed = true, owned = false`. Аналогично для записи (`autoRecordRules`, `autoRecordOwned`; ручные `StartRecording`/`StopRecording` снимают владение). Уведомления с префиксом «Автозапуск», событие состояния для UI. `ProcessWatcher::ActiveProcesses()` питает строку статуса на странице «Автозапуск приложений».
+
 ## 9. Расширяемость
 
 - **Кодеки**: `VideoEncoder` сейчас единственная реализация `NvEncoder`; для AMF/QSV достаточно добавить бэкенд с тем же контрактом (Open/RegisterInputTexture/Encode) и подключить его в `VideoPipeline::buildChain` по результату `HardwareDetector` (`amfRuntimePresent`, `qsvRuntimePresent`).
@@ -117,6 +124,6 @@
 ## 10. Тестируемость
 
 - Ядро не зависит от Win32-окна (кроме `HotkeyManager`/`AppCore`, которые тестируются на скрытом message-only окне).
-- Юнит-тесты (`tests/test_*.cpp`, 45 тестов) покрывают JSON/настройки, ReplayBuffer (RAM, SSD, выравнивание по keyframe, вытеснение, снимки при вытеснении/очистке, сегменты), хоткеи, AAC/муксер/ремюксер/обрезку/миниатюры (включая реальные H.264/AAC клипы, сгенерированные ffmpeg CLI), триггеры (внешнее событие, громкость с гистерезисом, горячие клавиши, журнал), галерею, квоты, восстановление, AppCore (валидация хоткеев и откат, персистентность, mute-хоткей).
+- Юнит-тесты (`tests/test_*.cpp`, 49 тестов) покрывают JSON/настройки, ReplayBuffer (RAM, SSD, выравнивание по keyframe, вытеснение, снимки при вытеснении/очистке, сегменты), хоткеи, AAC/муксер/ремюксер/обрезку/миниатюры (включая реальные H.264/AAC клипы, сгенерированные ffmpeg CLI), триггеры (внешнее событие, громкость с гистерезисом, горячие клавиши, журнал), галерею, квоты, восстановление, AppCore (валидация хоткеев и откат, персистентность, mute-хоткей).
 - Интеграционные сценарии (`scripts/integration-test.ps1`) работают через `sr_cli` на реальном NVENC.
 - Производительный сценарий (`scripts/perf-bench.ps1`) воспроизводит замеры из docs/PERFORMANCE.md.

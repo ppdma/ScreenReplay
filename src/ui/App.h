@@ -22,6 +22,7 @@ enum class Page {
     Record,
     Replay,
     Triggers,
+    AutoStart,
     Gallery,
     Video,
     Audio,
@@ -64,6 +65,7 @@ private:
     void DrawRecordPage(float x, float y, float w);
     void DrawReplayPage(float x, float y, float w);
     void DrawTriggersPage(float x, float y, float w);
+    void DrawAutoStartPage(float x, float y, float w);
     void DrawGalleryPage(float x, float y, float w);
     void DrawVideoPage(float x, float y, float w);
     void DrawAudioPage(float x, float y, float w);
@@ -143,6 +145,8 @@ private:
     std::wstring editWatchFile_;
     std::wstring editWatchPattern_;
     std::vector<std::pair<std::wstring, std::wstring>> editCustomTriggers_;  // name, hotkey
+    std::vector<std::wstring> editAutoRules_;       // process name per auto-start rule
+    std::wstring editNewAutoRule_;                  // "add rule" text field
     int replayCustomEditOpen_ = 0;  // 0 = hidden, 1 = shown (custom duration editor)
     std::wstring replayCustomText_;
     int capturingHotkey_ = -1;      // index in HotkeyBindings order, -1 = none

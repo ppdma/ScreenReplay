@@ -9,6 +9,7 @@
 #include "recording/RecordingSession.h"
 #include "storage/StorageManager.h"
 #include "triggers/EventTriggerEngine.h"
+#include "triggers/ProcessWatcher.h"
 
 #include <atomic>
 #include <chrono>
@@ -453,6 +454,183 @@ TEST_CASE(appcore_settings_validation_and_actions) {
     // Custom trigger hotkey notification with no triggers is harmless; out of range too.
     core.HandleHotkey(kHotkeyCustomBase + 3);
 
+    core.Shutdown();
+    CleanDir(dir);
+}
+
+TEST_CASE(process_name_normalization) {
+    CHECK_EQ(NormalizeProcessName("Cyberpunk2077"), std::string("cyberpunk2077.exe"));
+    CHECK_EQ(NormalizeProcessName("GAME.EXE"), std::string("game.exe"));
+    CHECK_EQ(NormalizeProcessName("C:\\Games\\My Game\\game.Exe"), std::string("game.exe"));
+    CHECK_EQ(NormalizeProcessName("  chrome.exe  "), std::string("chrome.exe"));
+    CHECK_EQ(NormalizeProcessName("data.bin"), std::string("data.bin"));
+    CHECK(NormalizeProcessName("   ").empty());
+    CHECK_EQ(NormalizeProcessName("C:/Portable/app.exe"), std::string("app.exe"));
+}
+
+TEST_CASE(process_watcher_reports_start_and_exit) {
+    const std::wstring dir = TestDir(L"watch");
+    CleanDir(dir);
+    const std::wstring unique = L"sr_watch_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    const std::wstring exePath = JoinPath(dir, unique + L".exe");
+    wchar_t sys[MAX_PATH]{};
+    GetSystemDirectoryW(sys, MAX_PATH);
+    CHECK(CopyFileW(JoinPath(sys, L"PING.EXE").c_str(), exePath.c_str(), FALSE));
+
+    Settings s;
+    AppAutoRule rule;
+    rule.process = WideToUtf8(unique);  // without ".exe" on purpose
+    rule.enableReplay = true;
+    rule.enabled = true;
+    s.autoRules.push_back(rule);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::pair<std::string, bool>> events;
+    ProcessWatcher pw;
+    pw.SetScanIntervalMs(120);
+    pw.Initialize([&](const AppAutoRule& r, bool started) {
+        std::lock_guard<std::mutex> lk(mu);
+        events.emplace_back(r.process, started);
+        cv.notify_all();
+    });
+    pw.ApplyRules(s.autoRules);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(pw.ActiveProcesses().empty());
+
+    // Launch a uniquely named copy of ping.exe that runs for about two seconds.
+    std::wstring cmd = L"\"" + exePath + L"\" -n 3 127.0.0.1";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(0);
+    CHECK(CreateProcessW(exePath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != 0);
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for(lk, std::chrono::seconds(3), [&] { return !events.empty(); });
+    }
+    CHECK(events.size() >= 1);
+    if (!events.empty()) {
+        CHECK(events[0].second == true);
+        CHECK_EQ(events[0].first, WideToUtf8(unique) + ".exe");
+    }
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for(lk, std::chrono::seconds(6), [&] { return events.size() >= 2; });
+    }
+    CHECK(events.size() >= 2);
+    if (events.size() >= 2) CHECK(events[1].second == false);
+    if (pi.hProcess) {
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    pw.ApplyRules({});
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(pw.ActiveProcesses().empty());
+    pw.Shutdown();
+    CleanDir(dir);
+}
+
+TEST_CASE(settings_auto_rules_roundtrip) {
+    const std::wstring dir = TestDir(L"auto_rules_cfg");
+    CleanDir(dir);
+    const std::wstring file = JoinPath(dir, L"settings.json");
+    DeleteFileW(file.c_str());
+    {
+        SettingsManager sm(file);
+        sm.Modify([](Settings& s) {
+            AppAutoRule a;
+            a.process = "Cyberpunk2077.exe";
+            a.enableReplay = true;
+            a.startRecording = true;
+            a.enabled = true;
+            s.autoRules.push_back(a);
+            AppAutoRule b;
+            b.process = "notepad.exe";
+            b.enableReplay = false;
+            b.startRecording = false;
+            b.enabled = false;
+            s.autoRules.push_back(b);
+        });
+        CHECK(sm.Save());
+    }
+    {
+        SettingsManager sm(file);
+        CHECK(sm.Load());
+        Settings s = sm.Snapshot();
+        CHECK_EQ(s.autoRules.size(), static_cast<size_t>(2));
+        if (s.autoRules.size() == 2) {
+            CHECK_EQ(s.autoRules[0].process, std::string("Cyberpunk2077.exe"));
+            CHECK(s.autoRules[0].enableReplay);
+            CHECK(s.autoRules[0].startRecording);
+            CHECK(s.autoRules[0].enabled);
+            CHECK_EQ(s.autoRules[1].process, std::string("notepad.exe"));
+            CHECK(!s.autoRules[1].enableReplay);
+            CHECK(!s.autoRules[1].enabled);
+        }
+    }
+    CleanDir(dir);
+}
+
+TEST_CASE(appcore_autostart_rule_enables_and_disables_replay) {
+    const std::wstring dir = TestDir(L"appcore_auto");
+    CleanDir(dir);
+    const std::wstring file = JoinPath(dir, L"settings.json");
+    DeleteFileW(file.c_str());
+    AppCore core;
+    core.Initialize(file);
+    if (!core.Hardware().nvenc.available) {
+        // GPU integration scenarios are skipped on machines without NVENC (e.g. CI runners).
+        core.Shutdown();
+        CleanDir(dir);
+        return;
+    }
+    Settings s = core.SnapshotSettings();
+    AppAutoRule rule;
+    rule.process = "sr_tests";  // the test executable itself is running right now
+    rule.enableReplay = true;
+    rule.startRecording = false;
+    rule.enabled = true;
+    s.autoRules.push_back(rule);
+    std::wstring err;
+    CHECK(core.ApplySettings(s, &err));
+    bool enabled = false;
+    for (int i = 0; i < 120 && !enabled; ++i) {
+        enabled = core.Recorder().IsReplayEnabled();
+        if (!enabled) Sleep(50);
+    }
+    CHECK(enabled);
+    CHECK(!core.ActiveAutoProcesses().empty());
+
+    // Manual override: the user turns replay off while the rule is active -> automation must not re-enable it.
+    core.SetReplayEnabled(false);
+    CHECK(!core.Recorder().IsReplayEnabled());
+    Sleep(2400);  // longer than the watcher scan interval
+    CHECK(!core.Recorder().IsReplayEnabled());
+
+    // Removing the rule releases automation state; replay stays off because the user turned it off.
+    s.autoRules.clear();
+    CHECK(core.ApplySettings(s, &err));
+    Sleep(300);
+    CHECK(!core.Recorder().IsReplayEnabled());
+
+    // Now the user enables replay manually and a rule for the running process is added: automation must not
+    // take ownership, so after the rule is removed the manually enabled replay remains on.
+    core.SetReplayEnabled(true);
+    CHECK(core.Recorder().IsReplayEnabled());
+    rule.process = "sr_tests.exe";
+    rule.enableReplay = true;
+    s.autoRules.push_back(rule);
+    CHECK(core.ApplySettings(s, &err));
+    Sleep(500);
+    s.autoRules.clear();
+    CHECK(core.ApplySettings(s, &err));
+    Sleep(300);
+    CHECK(core.Recorder().IsReplayEnabled());
+
+    core.SetReplayEnabled(false);
     core.Shutdown();
     CleanDir(dir);
 }

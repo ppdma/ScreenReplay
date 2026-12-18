@@ -131,6 +131,18 @@ Json ToJson(const Settings& s) {
         o.Set("preferLowLatency", p.preferLowLatency);
         j.Set("performance", o);
     }
+    {
+        Json arr = Json::Array();
+        for (const auto& r : s.autoRules) {
+            Json o = Json::Object();
+            o.Set("process", r.process);
+            o.Set("enableReplay", r.enableReplay);
+            o.Set("startRecording", r.startRecording);
+            o.Set("enabled", r.enabled);
+            arr.Push(o);
+        }
+        j.Set("autoRules", arr);
+    }
     return j;
 }
 
@@ -249,6 +261,17 @@ Settings FromJson(const Json& j) {
         o.adaptive = p->GetBool("adaptive", o.adaptive);
         o.maxQueuePackets = ClampT(p->GetInt("maxQueuePackets", o.maxQueuePackets), 64, 8192);
         o.preferLowLatency = p->GetBool("preferLowLatency", o.preferLowLatency);
+    }
+    if (const Json* arr = j.Find("autoRules")) {
+        for (const Json& ro : arr->Items()) {
+            AppAutoRule r;
+            r.process = Trim(ro.GetString("process", ""));
+            if (r.process.empty()) continue;
+            r.enableReplay = ro.GetBool("enableReplay", true);
+            r.startRecording = ro.GetBool("startRecording", false);
+            r.enabled = ro.GetBool("enabled", true);
+            s.autoRules.push_back(r);
+        }
     }
     return s;
 }

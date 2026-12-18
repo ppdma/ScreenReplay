@@ -83,6 +83,15 @@ struct TriggerSettings {
     std::vector<CustomTriggerHotkey> customHotkeys;
 };
 
+// Auto-start rule: while the given executable is running, automatically enable instant replay
+// (and optionally start recording). When it exits, automation reverts what it enabled itself.
+struct AppAutoRule {
+    std::string process;            // executable name, e.g. "Cyberpunk2077.exe" (case-insensitive, ".exe" optional)
+    bool enableReplay = true;       // keep the instant replay buffer on while the process runs
+    bool startRecording = false;    // optionally start a normal recording together with the process
+    bool enabled = true;            // rule is active
+};
+
 struct HotkeySettings {
     std::string record = "Alt+F9";
     std::string saveReplay = "Alt+F10";
@@ -117,6 +126,7 @@ struct Settings {
     TriggerSettings triggers;
     HotkeySettings hotkeys;
     PerformanceSettings performance;
+    std::vector<AppAutoRule> autoRules;
 };
 
 struct HotkeyBinding {

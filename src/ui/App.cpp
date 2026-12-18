@@ -24,8 +24,8 @@ constexpr UINT_PTR kTimerPerf = 1;
 constexpr const wchar_t* kWindowClass = L"ScreenReplayMainWindow";
 
 const wchar_t* const kPageNames[] = {L"Главная",       L"Запись экрана",       L"Мгновенные повторы", L"Автоматические повторы",
-                                     L"Галерея записей", L"Видео",              L"Аудио",              L"Горячие клавиши",
-                                     L"Производительность", L"Настройки",         L"О программе"};
+                                     L"Автозапуск приложений", L"Галерея записей", L"Видео",          L"Аудио",
+                                     L"Горячие клавиши", L"Производительность", L"Настройки",      L"О программе"};
 }  // namespace
 
 App::App() = default;
@@ -306,6 +306,7 @@ void App::Draw() {
         case Page::Record: DrawRecordPage(cx, top, cw); break;
         case Page::Replay: DrawReplayPage(cx, top, cw); break;
         case Page::Triggers: DrawTriggersPage(cx, top, cw); break;
+        case Page::AutoStart: DrawAutoStartPage(cx, top, cw); break;
         case Page::Gallery: DrawGalleryPage(cx, top, cw); break;
         case Page::Video: DrawVideoPage(cx, top, cw); break;
         case Page::Audio: DrawAudioPage(cx, top, cw); break;

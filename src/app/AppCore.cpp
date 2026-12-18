@@ -4,6 +4,7 @@
 #include "common/Logger.h"
 #include "storage/Screenshot.h"
 #include "storage/StorageManager.h"
+#include "triggers/ProcessWatcher.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,8 +19,17 @@ struct AppCore::Impl {
     std::unique_ptr<RecordingManager> recorder;
     std::unique_ptr<HotkeyManager> hotkeys;
     std::unique_ptr<EventTriggerEngine> triggers;
+    std::unique_ptr<ProcessWatcher> processWatcher;
     std::unique_ptr<PerformanceMonitor> perf;
     std::unique_ptr<GalleryManager> gallery;
+
+    // Auto-start rules state (guarded by autoMu). The watcher thread calls OnAutoRuleEvent().
+    std::mutex autoMu;
+    std::set<std::string> autoReplayRules;   // processes whose rule wants the replay buffer on
+    bool autoReplayOwned = false;            // automation enabled the buffer and the user did not override it
+    bool autoReplaySuppressed = false;       // user turned the buffer off manually -> do not auto-enable until rules end
+    std::set<std::string> autoRecordRules;
+    bool autoRecordOwned = false;
     HardwareInfo hardware;
     std::vector<DisplayInfo> displays;
     std::vector<AudioDeviceInfo> audioDevices;
@@ -129,6 +139,73 @@ struct AppCore::Impl {
     void Notify(const std::wstring& title, const std::wstring& message, bool isError) {
         if (owner && owner->OnNotify && !shuttingDown.load()) owner->OnNotify(title, message, isError);
     }
+
+    // Rule state machine shared by auto-start rules and manual user actions:
+    //  - process starts: automation remembers it; if the user has not suppressed replay and the buffer is off,
+    //    automation turns it on and marks it as owned;
+    //  - process exits: when no matching rule remains, automation turns off only what it enabled itself;
+    //  - a manual toggle always wins: turning on -> user owns it (automation will not disable it on exit);
+    //    turning off during a game -> suppressed until all rules stop matching.
+    void OnAutoRuleEvent(const AppAutoRule& rule, bool started) {
+        if (shuttingDown.load() || !owner) return;
+        if (rule.startRecording) {
+            bool doStart = false, doStop = false;
+            {
+                std::lock_guard<std::mutex> lk(autoMu);
+                if (started) {
+                    autoRecordRules.insert(rule.process);
+                    if (!autoRecordOwned && !recorder->IsRecording()) {
+                        autoRecordOwned = true;
+                        doStart = true;
+                    }
+                } else {
+                    autoRecordRules.erase(rule.process);
+                    if (autoRecordRules.empty()) {
+                        if (autoRecordOwned && recorder->IsRecording()) doStop = true;
+                        autoRecordOwned = false;
+                    }
+                }
+            }
+            if (doStart) {
+                if (!recorder->IsRecording()) {
+                    const std::wstring proc = Utf8ToWide(rule.process);
+                    if (recorder->StartRecording()) {
+                        Notify(L"Автозапуск", L"Запись начата автоматически: " + proc, false);
+                    } else {
+                        std::lock_guard<std::mutex> lk(autoMu);
+                        autoRecordOwned = false;
+                        Notify(L"Автозапуск", L"Не удалось начать запись автоматически: " + proc, true);
+                    }
+                }
+            }
+            if (doStop) {
+                owner->StopRecording();
+                Notify(L"Автозапуск", L"Запись остановлена автоматически: " + Utf8ToWide(rule.process), false);
+            }
+        }
+        if (rule.enableReplay) {
+            bool doEnable = false, doDisable = false;
+            {
+                std::lock_guard<std::mutex> lk(autoMu);
+                if (started) {
+                    autoReplayRules.insert(rule.process);
+                    if (!autoReplaySuppressed && !autoReplayOwned && !recorder->IsReplayEnabled()) {
+                        autoReplayOwned = true;
+                        doEnable = true;
+                    }
+                } else {
+                    autoReplayRules.erase(rule.process);
+                    if (autoReplayRules.empty()) {
+                        if (autoReplayOwned && recorder->IsReplayEnabled()) doDisable = true;
+                        autoReplayOwned = false;
+                        autoReplaySuppressed = false;
+                    }
+                }
+            }
+            if (doEnable) owner->ApplyReplayEnabled(true, Utf8ToWide(rule.process));
+            if (doDisable) owner->ApplyReplayEnabled(false, Utf8ToWide(rule.process));
+        }
+    }
 };
 
 AppCore::AppCore() : impl_(std::make_unique<Impl>()) { impl_->owner = this; }
@@ -188,6 +265,10 @@ bool AppCore::Initialize(const std::wstring& settingsPath) {
         di.recorder->SaveReplayWithPostWindow(ev.preSeconds, ev.postSeconds, tag);
     });
 
+    d.processWatcher = std::make_unique<ProcessWatcher>();
+    d.processWatcher->Initialize([this](const AppAutoRule& rule, bool started) { impl_->OnAutoRuleEvent(rule, started); });
+    d.processWatcher->ApplyRules(d.settings->Snapshot().autoRules);
+
     d.perf = std::make_unique<PerformanceMonitor>();
     d.perf->Init(StorageManager::ResolveSaveDir(d.settings->Snapshot()));
     d.gallery = std::make_unique<GalleryManager>(StorageManager::ResolveSaveDir(d.settings->Snapshot()));
@@ -202,11 +283,13 @@ void AppCore::Shutdown() {
     Impl& d = *impl_;
     if (!d.initialized) return;
     d.shuttingDown.store(true);
+    if (d.processWatcher) d.processWatcher->Shutdown();
     if (d.triggers) d.triggers->Shutdown();
     if (d.hotkeys) d.hotkeys->Shutdown();
     if (d.recorder) d.recorder->Shutdown();
     if (d.perf) d.perf->Shutdown();
     d.triggers.reset();
+    d.processWatcher.reset();
     d.hotkeys.reset();
     d.recorder.reset();
     d.perf.reset();
@@ -242,6 +325,7 @@ bool AppCore::ApplySettings(Settings newSettings, std::wstring* err) {
     d.recorder->SetPushToTalkActive(newSettings.audio.pushToTalk);
     d.recorder->ApplySettings(newSettings);
     d.triggers->ApplySettings(newSettings);
+    if (d.processWatcher) d.processWatcher->ApplyRules(newSettings.autoRules);
     d.gallery->SetSaveDir(StorageManager::ResolveSaveDir(newSettings));
     d.perf->Init(StorageManager::ResolveSaveDir(newSettings));
     if (d.displays.empty()) d.displays = HardwareDetector::EnumerateDisplays();
@@ -253,22 +337,52 @@ bool AppCore::ApplySettings(Settings newSettings, std::wstring* err) {
 
 void AppCore::SetReplayEnabled(bool on) {
     Impl& d = *impl_;
+    {
+        // A manual action always wins over automation.
+        std::lock_guard<std::mutex> lk(d.autoMu);
+        if (on) {
+            d.autoReplaySuppressed = false;
+            d.autoReplayOwned = false;  // the user owns the enabled state now
+        } else {
+            if (!d.autoReplayRules.empty()) d.autoReplaySuppressed = true;
+            d.autoReplayOwned = false;
+        }
+    }
+    ApplyReplayEnabled(on, L"");
+}
+
+void AppCore::ApplyReplayEnabled(bool on, const std::wstring& autoReason) {
+    Impl& d = *impl_;
     if (d.recorder->IsReplayEnabled() == on) return;
     d.recorder->SetReplayEnabled(on);
     const bool actual = d.recorder->IsReplayEnabled();
     d.settings->Modify([actual](Settings& s) { s.replay.enabled = actual; });
     d.settings->Save();
+    const bool automatic = !autoReason.empty();
     if (on && !actual) {
         const RecordingState st = d.recorder->GetState();
-        d.Notify(L"ScreenReplay", L"Не удалось включить мгновенные повторы: " + (st.lastError.empty() ? std::wstring(L"неизвестная ошибка") : st.lastError), true);
+        const std::wstring reason = st.lastError.empty() ? std::wstring(L"неизвестная ошибка") : st.lastError;
+        d.Notify(automatic ? L"Автозапуск" : L"ScreenReplay",
+                 (automatic ? L"Не удалось включить мгновенные повторы автоматически (" + autoReason + L"): " : L"Не удалось включить мгновенные повторы: ") + reason,
+                 true);
     } else if (d.settings->Snapshot().recording.notifications) {
-        d.Notify(L"ScreenReplay", on ? L"Мгновенные повторы включены" : L"Мгновенные повторы выключены", false);
+        if (automatic) {
+            d.Notify(L"Автозапуск", on ? (L"Мгновенные повторы включены автоматически: " + autoReason)
+                                        : (L"Мгновенные повторы выключены автоматически: " + autoReason),
+                     false);
+        } else {
+            d.Notify(L"ScreenReplay", on ? L"Мгновенные повторы включены" : L"Мгновенные повторы выключены", false);
+        }
     }
     if (OnStateChanged) OnStateChanged();
 }
 
 bool AppCore::StartRecording() {
     Impl& d = *impl_;
+    {
+        std::lock_guard<std::mutex> lk(d.autoMu);
+        d.autoRecordOwned = false;  // started manually: automation must not stop it on process exit
+    }
     std::string err;
     if (!d.recorder->StartRecording(&err)) {
         d.Notify(L"ScreenReplay", L"Не удалось начать запись: " + Utf8ToWide(err), true);
@@ -281,6 +395,10 @@ bool AppCore::StartRecording() {
 
 void AppCore::StopRecording() {
     Impl& d = *impl_;
+    {
+        std::lock_guard<std::mutex> lk(d.autoMu);
+        d.autoRecordOwned = false;  // stopped manually
+    }
     if (!d.recorder->IsRecording()) return;
     d.recorder->StopRecording();
     if (OnStateChanged) OnStateChanged();
@@ -368,5 +486,10 @@ GalleryManager& AppCore::Gallery() { return *impl_->gallery; }
 const HardwareInfo& AppCore::Hardware() { return impl_->hardware; }
 const std::vector<DisplayInfo>& AppCore::Displays() { return impl_->displays; }
 const std::vector<AudioDeviceInfo>& AppCore::AudioDevices() { return impl_->audioDevices; }
+
+std::vector<std::string> AppCore::ActiveAutoProcesses() const {
+    if (!impl_->processWatcher) return {};
+    return impl_->processWatcher->ActiveProcesses();
+}
 
 }  // namespace sr

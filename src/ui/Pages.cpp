@@ -369,10 +369,14 @@ void App::DrawReplayPage(float x, float y, float w) {
                 changed = true;
             }
             if (ui_->Button(7011, x + 392, cy, 100, 34, L"Применить", ButtonStyle::Primary)) {
+                if (uiState_.activeEdit == 3002) {
+                    replayCustomText_ = uiState_.editBuffer;
+                    uiState_.activeEdit = -1;
+                    uiState_.editTarget = nullptr;
+                }
                 const int v = std::clamp(std::atoi(WideToUtf8(replayCustomText_).c_str()), 5, 3600);
                 s_.replay.durationSec = v;
                 replayCustomEditOpen_ = 0;
-                uiState_.activeEdit = -1;
                 changed = true;
             }
         }
