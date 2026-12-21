@@ -6,7 +6,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-    !define APP_VERSION "0.7.0"
+    !define APP_VERSION "0.8.0"
 !endif
 !ifndef OUT_DIR
     !define OUT_DIR "..\dist"
@@ -30,7 +30,7 @@ ShowUninstDetails show
 !define MUI_UNICON "..\res\ScreenReplay.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "Запустить ${APP_NAME}"
+!define MUI_FINISHPAGE_RUN_TEXT "$(FINISH_RUN)"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -51,7 +51,7 @@ LangString DESC_SecDesktop ${LANG_ENGLISH} "Create a ScreenReplay desktop shortc
 LangString DESC_SecAuto ${LANG_RUSSIAN} "Добавить ScreenReplay в автозагрузку Windows (запуск свёрнутым в трей)."
 LangString DESC_SecAuto ${LANG_ENGLISH} "Add ScreenReplay to Windows startup (starts minimized to the tray)."
 
-Section "ScreenReplay (обязательно)" SecMain
+Section "ScreenReplay" SecMain
     SectionIn RO
     SetOutPath "$INSTDIR"
     File /r "${STAGE_DIR}\*.*"
@@ -62,8 +62,8 @@ Section "ScreenReplay (обязательно)" SecMain
 
     CreateDirectory "$SMPROGRAMS\${APP_NAME}"
     CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
-    CreateShortCut "$SMPROGRAMS\${APP_NAME}\Обрезка и галерея (CLI).lnk" "$INSTDIR\sr_cli.exe" "--help"
-    CreateShortCut "$SMPROGRAMS\${APP_NAME}\Удалить ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+    CreateShortCut "$SMPROGRAMS\${APP_NAME}\$(LINK_CLI).lnk" "$INSTDIR\sr_cli.exe" "--help"
+    CreateShortCut "$SMPROGRAMS\${APP_NAME}\$(LINK_UNINSTALL).lnk" "$INSTDIR\Uninstall.exe"
 
     WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
     WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
@@ -76,13 +76,33 @@ Section "ScreenReplay (обязательно)" SecMain
     WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
-Section "Ярлык на рабочем столе" SecDesktop
+Section "Desktop shortcut" SecDesktop
     CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
 SectionEnd
 
-Section "Запускать вместе с Windows (свёрнутым в трей)" SecAuto
+Section "Run with Windows (minimized to tray)" SecAuto
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ScreenReplay" '$\"$INSTDIR\${APP_EXE}$\" --minimized'
 SectionEnd
+
+LangString FINISH_RUN ${LANG_RUSSIAN} "Запустить ${APP_NAME}"
+LangString FINISH_RUN ${LANG_ENGLISH} "Launch ${APP_NAME}"
+LangString LINK_CLI ${LANG_RUSSIAN} "Обрезка и галерея (CLI)"
+LangString LINK_CLI ${LANG_ENGLISH} "Trim and gallery (CLI)"
+LangString LINK_UNINSTALL ${LANG_RUSSIAN} "Удалить ${APP_NAME}"
+LangString LINK_UNINSTALL ${LANG_ENGLISH} "Uninstall ${APP_NAME}"
+LangString SEC_MAIN ${LANG_RUSSIAN} "ScreenReplay (обязательно)"
+LangString SEC_MAIN ${LANG_ENGLISH} "ScreenReplay (required)"
+LangString SEC_DESKTOP ${LANG_RUSSIAN} "Ярлык на рабочем столе"
+LangString SEC_DESKTOP ${LANG_ENGLISH} "Desktop shortcut"
+LangString SEC_AUTO ${LANG_RUSSIAN} "Запускать вместе с Windows (свёрнутым в трей)"
+LangString SEC_AUTO ${LANG_ENGLISH} "Run with Windows (minimized to tray)"
+
+Function .onInit
+    ; MUI already selected the installer language from the Windows UI language.
+    SectionSetText 0 "$(SEC_MAIN)"
+    SectionSetText 1 "$(SEC_DESKTOP)"
+    SectionSetText 2 "$(SEC_AUTO)"
+FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
     !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} $(DESC_SecMain)

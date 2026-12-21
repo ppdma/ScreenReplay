@@ -45,15 +45,15 @@ jobs:
 
       - name: Package portable zip and installer
         shell: pwsh
-        run: ./scripts/package.ps1 -Config release -Version 0.7.0 -NsisDir "$env:NSIS_DIR" -SkipBuild
+        run: ./scripts/package.ps1 -Config release -Version 0.8.0 -NsisDir "$env:NSIS_DIR" -SkipBuild
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ScreenReplay-0.7.0-win64
+          name: ScreenReplay-0.8.0-win64
           path: |
-            dist/ScreenReplay-0.7.0-portable-win64.zip
-            dist/ScreenReplay-0.7.0-setup.exe
+            dist/ScreenReplay-0.8.0-portable-win64.zip
+            dist/ScreenReplay-0.8.0-setup.exe
           if-no-files-found: error
 
       - name: Attach artifacts to GitHub release (tags only)
@@ -61,6 +61,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/ScreenReplay-0.7.0-portable-win64.zip
-            dist/ScreenReplay-0.7.0-setup.exe
+            dist/ScreenReplay-0.8.0-portable-win64.zip
+            dist/ScreenReplay-0.8.0-setup.exe
           generate_release_notes: true

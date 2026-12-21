@@ -102,7 +102,11 @@ const std::pair<const wchar_t*, const wchar_t*> kDict[] = {
 };
 
 const std::pair<const wchar_t*, const wchar_t*> kPhrases[] = {
-    {L"версия ", L"version "}, {L"Локально · без телеметрии", L"Local · no telemetry"}, {L"CPU процесса ", L"Process CPU "},
+    {L"версия ", L"version "}, {L"Микрофон выключен", L"Microphone muted"}, {L"Остановить запись", L"Stop recording"},
+    {L"Начать запись", L"Start recording"}, {L"Сохранить мгновенный повтор", L"Save instant replay"},
+    {L"Открыть ScreenReplay", L"Open ScreenReplay"}, {L"Готово", L"Ready"}, {L"Запись не активна", L"Recording is off"},
+    {L"Повторы выключены", L"Replay off"}, {L"Повторы: ", L"Replay: "}, {L"Запись ", L"Recording "},
+    {L"Локально · без телеметрии", L"Local · no telemetry"}, {L"текущая версия", L"current version"}, {L"Локально · без телеметрии", L"Local · no telemetry"}, {L"CPU процесса ", L"Process CPU "},
     {L"Загрузка CPU (система)", L"CPU load (system)"}, {L"Видеокодировщик (GPU)", L"Video encoder (GPU)"}, {L"Процесс:", L"Process:"},
     {L"RAM занято: ", L"RAM used: "}, {L"за текущий сеанс", L"this session"}, {L"ошибок нет", L"no errors"}, {L"выкл", L"off"},
     {L"Последние 5 мин сохраняются по горячей клавише без перекодирования", L"Last 5 min saved by hotkey without re-encoding"},

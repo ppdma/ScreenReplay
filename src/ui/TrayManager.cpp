@@ -1,5 +1,7 @@
 #include "ui/TrayManager.h"
 
+#include "common/Localization.h"
+
 #include "common/Logger.h"
 
 #include <vector>
@@ -125,14 +127,14 @@ void TrayManager::Notify(const std::wstring& title, const std::wstring& message,
 UINT TrayManager::ShowMenu(HWND hwnd, bool recording, bool replayEnabled, bool micEnabled, bool micMuted) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
-    AppendMenuW(menu, MF_STRING, kMenuOpen, L"Открыть ScreenReplay");
+    AppendMenuW(menu, MF_STRING, kMenuOpen, Tr(L"Открыть ScreenReplay").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuToggleRecord, recording ? L"Остановить запись" : L"Начать запись");
-    AppendMenuW(menu, MF_STRING | (replayEnabled ? 0 : MF_GRAYED), kMenuSaveReplay, L"Сохранить мгновенный повтор");
-    AppendMenuW(menu, MF_STRING | (replayEnabled ? MF_CHECKED : 0), kMenuToggleReplay, L"Мгновенные повторы");
-    AppendMenuW(menu, MF_STRING | (micEnabled ? 0 : MF_GRAYED) | (micMuted ? MF_CHECKED : 0), kMenuToggleMic, L"Микрофон выключен");
+    AppendMenuW(menu, MF_STRING, kMenuToggleRecord, recording ? Tr(L"Остановить запись").c_str() : Tr(L"Начать запись").c_str());
+    AppendMenuW(menu, MF_STRING | (replayEnabled ? 0 : MF_GRAYED), kMenuSaveReplay, Tr(L"Сохранить мгновенный повтор").c_str());
+    AppendMenuW(menu, MF_STRING | (replayEnabled ? MF_CHECKED : 0), kMenuToggleReplay, Tr(L"Мгновенные повторы").c_str());
+    AppendMenuW(menu, MF_STRING | (micEnabled ? 0 : MF_GRAYED) | (micMuted ? MF_CHECKED : 0), kMenuToggleMic, Tr(L"Микрофон выключен").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuExit, L"Выход");
+    AppendMenuW(menu, MF_STRING, kMenuExit, Tr(L"Выход").c_str());
     SetForegroundWindow(hwnd);
     POINT pt{};
     GetCursorPos(&pt);
