@@ -2,6 +2,7 @@
 #include "ui/App.h"
 
 #include "common/Common.h"
+#include "common/Localization.h"
 #include "common/Logger.h"
 #include "storage/StorageManager.h"
 #include "ui/Theme.h"
@@ -99,6 +100,7 @@ int App::Run(HINSTANCE hInst, int /*nCmdShow*/, const std::wstring& settingsPath
     core_.Initialize(settingsPath);
     coreInitialized_ = true;
     s_ = core_.SnapshotSettings();
+    SetUiLanguage(s_.general.uiLanguage);
     SyncTextBuffersFromSettings();
     state_ = core_.State();
     wchar_t exeBuf[MAX_PATH * 2]{};
@@ -147,7 +149,7 @@ void App::RequestRedraw() {
 
 void App::UpdateWindowTitle() {
     if (!hwnd_) return;
-    SetWindowTextW(hwnd_, state_.recording ? L"ScreenReplay — запись" : L"ScreenReplay");
+    SetWindowTextW(hwnd_, state_.recording ? Tr(L"ScreenReplay — запись").c_str() : L"ScreenReplay");
 }
 
 void App::UpdateTray() {
@@ -157,7 +159,7 @@ void App::UpdateTray() {
     else tip += L" — запись выключена";
     tip += state_.replayEnabled ? L" · повторы вкл" : L" · повторы выкл";
     if (state_.micMuted) tip += L" · микрофон выкл";
-    tray_.Update(state_.recording, state_.replayEnabled, state_.micMuted, tip);
+    tray_.Update(state_.recording, state_.replayEnabled, state_.micMuted, Tr(tip));
     UpdateWindowTitle();
 }
 
@@ -368,6 +370,7 @@ void App::ApplyCurrentSettings() {
         SyncEditableFromCore();
         return;
     }
+    SetUiLanguage(s_.general.uiLanguage);
     if (!err.empty()) {
         SetStatus(L"Настройки сохранены, но: " + err, true);
     } else {

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(ScreenReplay VERSION 0.6.0 LANGUAGES CXX)
+project(ScreenReplay VERSION 0.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -46,6 +46,7 @@ set(SR_CORE_SOURCES
     src/common/Common.cpp
     src/common/Json.cpp
     src/common/Logger.cpp
+    src/common/Localization.cpp
     src/common/Settings.cpp
     src/buffer/ReplayBuffer.cpp
     src/hotkeys/HotkeyManager.cpp

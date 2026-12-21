@@ -1,5 +1,7 @@
 #include "ui/Ui.h"
 
+#include "common/Localization.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -66,6 +68,7 @@ void Ui::StrokeRect(float x, float y, float w, float h, uint32_t color, float ra
 void Ui::Text(float x, float y, float w, float h, const std::wstring& text, float size, DWRITE_FONT_WEIGHT weight, uint32_t color,
               DWRITE_TEXT_ALIGNMENT align, bool wrap, DWRITE_PARAGRAPH_ALIGNMENT valign, DWRITE_WORD_WRAPPING wrapping) {
     if (text.empty()) return;
+    const std::wstring trText = Tr(text);
     IDWriteTextFormat* f = Format(size, weight, align, wrap ? DWRITE_WORD_WRAPPING_WRAP : wrapping);
     ID2D1SolidColorBrush* b = Brush(color);
     if (!f || !b) return;
@@ -73,7 +76,7 @@ void Ui::Text(float x, float y, float w, float h, const std::wstring& text, floa
     if (valign == DWRITE_PARAGRAPH_ALIGNMENT_CENTER) ty = y + (h - size * 1.32f) * 0.5f;
     else if (valign == DWRITE_PARAGRAPH_ALIGNMENT_FAR) ty = y + h - size * 1.32f;
     const D2D1_RECT_F r = D2D1::RectF(x, ty, x + w, ty + h + (wrap ? 2.0f : size * 0.4f));
-    rt_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), f, r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    rt_->DrawTextW(trText.c_str(), static_cast<UINT32>(trText.size()), f, r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 void Ui::Panel(float x, float y, float w, float h, uint32_t fill, uint32_t border, float radius) {

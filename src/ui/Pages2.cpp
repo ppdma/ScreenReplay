@@ -633,7 +633,7 @@ void App::DrawSettingsPage(float x, float y, float w) {
     const float inner = w - 40.0f;
 
     {
-        const float ph = 256.0f;
+        const float ph = 318.0f;
         ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
         ui_->Text(x + 20, y + 12, inner, 20, L"Общие", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
         if (ui_->Toggle(70, x + 20, y + 38, inner, L"Запускать вместе с Windows", L"Автозапуск через HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run (--minimized)", s_.general.autoStart)) {
@@ -650,6 +650,12 @@ void App::DrawSettingsPage(float x, float y, float w) {
         }
         if (ui_->Toggle(73, x + 20, y + 188, inner, L"Включать мгновенные повторы при запуске", L"Буфер начнёт заполняться сразу после старта приложения", s_.general.startReplayOnLaunch)) {
             s_.general.startReplayOnLaunch = !s_.general.startReplayOnLaunch;
+            changed = true;
+        }
+        const int langCur = s_.general.uiLanguage == "en" ? 1 : 0;
+        const int langNew = ui_->Combo(75, x + 20, y + 244, 320, L"Язык интерфейса", {L"Русский", L"English"}, langCur);
+        if (langNew != langCur && (langNew == 0 || langNew == 1)) {
+            s_.general.uiLanguage = langNew == 1 ? "en" : "ru";
             changed = true;
         }
         y += ph + 16.0f;

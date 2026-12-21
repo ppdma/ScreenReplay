@@ -1,6 +1,7 @@
 #include "app/AppCore.h"
 
 #include "common/Common.h"
+#include "common/Localization.h"
 #include "common/Logger.h"
 #include "storage/Screenshot.h"
 #include "storage/StorageManager.h"
@@ -150,7 +151,7 @@ struct AppCore::Impl {
     }
 
     void Notify(const std::wstring& title, const std::wstring& message, bool isError) {
-        if (owner && owner->OnNotify && !shuttingDown.load()) owner->OnNotify(title, message, isError);
+        if (owner && owner->OnNotify && !shuttingDown.load()) owner->OnNotify(Tr(title), Tr(message), isError);
     }
 
     // Rule state machine shared by auto-start rules and manual user actions:
