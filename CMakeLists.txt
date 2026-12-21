@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(ScreenReplay VERSION 0.9.0 LANGUAGES CXX)
+project(ScreenReplay VERSION 0.10.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -134,12 +134,13 @@ if(SR_BUILD_UI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/App.cpp")
         src/ui/Pages.cpp
         src/ui/Pages2.cpp
         src/ui/PagesEditor.cpp
+        src/ui/MediaPlayer.cpp
         src/ui/Ui.cpp
         src/ui/TrayManager.cpp
         res/ScreenReplay.rc
     )
     target_include_directories(ScreenReplay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/res")
-    target_link_libraries(ScreenReplay PRIVATE ScreenReplayCore d2d1 dwrite windowscodecs)
+    target_link_libraries(ScreenReplay PRIVATE ScreenReplayCore d2d1 dwrite windowscodecs mf mfplat mfplay mfuuid evr)
     sr_copy_runtime_dlls(ScreenReplay)
     set_target_properties(ScreenReplay PROPERTIES OUTPUT_NAME "ScreenReplay")
 endif()

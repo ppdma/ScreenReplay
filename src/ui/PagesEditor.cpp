@@ -6,6 +6,7 @@
 #include "common/Logger.h"
 #include "editor/ClipEditor.h"
 #include "media/MediaRemuxer.h"
+#include "ui/MediaPlayer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -644,6 +645,10 @@ void App::DrawEditorPage(float x, float y, float w) {
             syncWatermark();
             syncSlowmo();
             StartEditorExport();
+        }
+        if (ui_->Button(7708, x + w - 432, y + 17, 114, 36, L"Просмотр", ButtonStyle::Secondary)) {
+            std::wstring perr;
+            if (!OpenMediaPlayer(hwnd_, editorSourcePath_, editorSourceName_, &perr)) SetStatus(perr.empty() ? L"Не удалось открыть плеер" : perr, true);
         }
         if (ui_->Button(7704, x + w - 310, y + 17, 132, 36, L"Сохранить проект", ButtonStyle::Secondary)) {
             commitEditorField();

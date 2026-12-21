@@ -50,7 +50,7 @@ const std::pair<const wchar_t*, const wchar_t*> kDict[] = {
     {L"Автоматически удалять старые записи", L"Automatically delete old recordings"},
     {L"Профиль качества", L"Quality profile"}, {L"Режим захвата", L"Capture mode"},
     // Editor
-    {L"Редактор клипа", L"Clip editor"}, {L"Точная обрезка с перекодированием NVENC, аннотации поверх видео и сохранение проекта рядом с клипом", L"Exact NVENC trim, on-video annotations and project saved next to the clip"},
+    {L"Редактор клипа", L"Clip editor"}, {L"Просмотр", L"Preview"}, {L"Точная обрезка с перекодированием NVENC, аннотации поверх видео и сохранение проекта рядом с клипом", L"Exact NVENC trim, on-video annotations and project saved next to the clip"},
     {L"Аннотации", L"Annotations"}, {L"Инструмент", L"Tool"}, {L"Выбор", L"Select"}, {L"Текст", L"Text"}, {L"Стрелка", L"Arrow"},
     {L"Прямоугольник", L"Rectangle"}, {L"Овал", L"Ellipse"}, {L"Метка", L"Marker"}, {L"Размытие", L"Blur"}, {L"Зум", L"Zoom"},
     {L"Цвет:", L"Color:"}, {L"Выбрано: ", L"Selected: "}, {L"Текст / подпись", L"Text / label"}, {L"Размер", L"Size"},

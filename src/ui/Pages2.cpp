@@ -4,6 +4,7 @@
 #include "common/Common.h"
 #include "common/Logger.h"
 #include "storage/StorageManager.h"
+#include "ui/MediaPlayer.h"
 #include "triggers/ProcessWatcher.h"
 
 #include <shellapi.h>
@@ -324,7 +325,9 @@ void App::DrawGalleryPage(float x, float y, float w) {
         const float bw3 = (iw - 16) / 3.0f;
         if (ui_->Button(7410, ix, dy, bw3, 34, L"Воспроизвести", ButtonStyle::Primary)) {
             std::wstring err;
-            if (!GalleryManager::OpenInPlayer(it.path, &err)) SetStatus(err, true);
+            if (!OpenMediaPlayer(hwnd_, it.path, it.fileName, &err)) {
+                if (!GalleryManager::OpenInPlayer(it.path, &err)) SetStatus(err, true);
+            }
         }
         if (ui_->Button(7411, ix + bw3 + 8, dy, bw3, 34, L"Показать в папке", ButtonStyle::Secondary)) GalleryManager::RevealInExplorer(it.path);
         bool deleted = false;
