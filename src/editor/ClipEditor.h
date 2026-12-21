@@ -12,7 +12,7 @@
 
 namespace sr {
 
-enum class AnnotationType { Text = 0, Arrow, Rect, Ellipse, Marker, Blur };
+enum class AnnotationType { Text = 0, Arrow, Rect, Ellipse, Marker, Blur, Zoom };
 
 // Output framing for the exported clip. Crop is centered in the source frame; output resolution is
 // derived from the source height (no upscaling), e.g. 1920x1080 -> 608x1080 for 9:16.
@@ -34,8 +34,15 @@ struct ClipAnnotation {
 struct ClipEditProject {
     double trimStartSec = 0.0;
     double trimEndSec = 0.0;    // 0 = until the end
-    double speed = 1.0;         // 0.25..4.0; output duration = (trimEnd - trimStart) / speed (varispeed audio)
+    double speed = 1.0;         // 0.25..4.0; output duration = (trimEnd - trimStart) / speed
+    bool preservePitch = true;  // time-stretch audio (FFmpeg atempo) instead of varispeed; falls back to varispeed if unavailable
     int aspect = 0;             // ClipAspect
+    // Text watermark burned into every exported frame (preview shows it too).
+    bool watermarkEnabled = false;
+    std::string watermarkText = "ScreenReplay";
+    int watermarkCorner = 3;    // 0 = top-left, 1 = top-right, 2 = bottom-left, 3 = bottom-right
+    int watermarkSize = 28;     // px at 1080p
+    int watermarkOpacity = 70;  // 0..100 %
     std::vector<ClipAnnotation> annotations;
 
     bool IsActive(const ClipAnnotation& a, double clipTimeSec) const;  // clipTimeSec is on the output timeline
@@ -45,6 +52,14 @@ struct ClipEditProject {
 // Computes output dimensions (even, no upscaling) and the normalized source crop rectangle for the requested aspect.
 void ClipCropGeometry(int aspect, int srcWidth, int srcHeight, int& outWidth, int& outHeight, double* normX = nullptr,
                       double* normY = nullptr, double* normW = nullptr, double* normH = nullptr);
+
+// Normalized source rectangle visible at clipTimeSec: starts from the base aspect crop and applies smooth zoom
+// annotations (type Zoom: x1,y1 = focus point in output coordinates, startSec..endSec = effect window,
+// size = zoom percentage, e.g. 150 = 1.5x). Returns the base rectangle when no zoom is active.
+struct ClipViewRect {
+    double x = 0.0, y = 0.0, w = 1.0, h = 1.0;
+};
+ClipViewRect ComputeClipView(const ClipEditProject& p, double clipTimeSec, double baseX, double baseY, double baseW, double baseH);
 
 const char* AnnotationTypeKey(AnnotationType t);
 std::wstring AnnotationTypeLabel(AnnotationType t);

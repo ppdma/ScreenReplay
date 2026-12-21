@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(ScreenReplay VERSION 0.4.0 LANGUAGES CXX)
+project(ScreenReplay VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -101,6 +101,7 @@ set(SR_FFMPEG_LIBS
     "${SR_FFMPEG_DIR}/lib/avutil.lib"
     "${SR_FFMPEG_DIR}/lib/swscale.lib"
     "${SR_FFMPEG_DIR}/lib/swresample.lib"
+    "${SR_FFMPEG_DIR}/lib/avfilter.lib"
 )
 target_link_libraries(ScreenReplayCore PUBLIC
     d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 oleaut32 uuid shlwapi version

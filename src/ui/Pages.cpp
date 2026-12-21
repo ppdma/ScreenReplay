@@ -9,8 +9,33 @@
 
 #include <algorithm>
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 namespace sr::ui {
+
+bool BrowseForFolderDialog(HWND owner, const std::wstring& initial, std::wstring& out) {
+    out.clear();
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
+    DWORD opts = 0;
+    if (SUCCEEDED(dlg->GetOptions(&opts))) {
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    }
+    dlg->SetTitle(L"Выберите папку для записей и повторов ScreenReplay");
+    if (!initial.empty()) {
+        Microsoft::WRL::ComPtr<IShellItem> folder;
+        if (SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr, IID_PPV_ARGS(&folder)))) dlg->SetFolder(folder.Get());
+    }
+    if (FAILED(dlg->Show(owner))) return false;
+    Microsoft::WRL::ComPtr<IShellItem> result;
+    if (FAILED(dlg->GetResult(&result))) return false;
+    PWSTR path = nullptr;
+    if (FAILED(result->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path) return false;
+    out = path;
+    CoTaskMemFree(path);
+    return !out.empty();
+}
 
 namespace {
 const wchar_t* const kProfileKeys[] = {L"economy", L"balanced", L"high", L"max", L"custom"};
@@ -324,10 +349,30 @@ void App::DrawRecordPage(float x, float y, float w) {
             s_.video.splitMinutes = split;
             changed = true;
         }
-        ui_->Edit(3001, x + 20, y + 112, w - 190, L"Папка сохранения (пусто = Видео\\ScreenReplay)", editSaveDir_, DefaultVideoDir());
-        if (ui_->Button(20, x + w - 156, y + 132, 136, 32, L"Открыть папку", ButtonStyle::Secondary)) {
+        ui_->Edit(3001, x + 20, y + 112, w - 412, L"Папка для записей и повторов (пусто = Видео\\ScreenReplay)", editSaveDir_, DefaultVideoDir());
+        if (ui_->Button(20, x + w - 376, y + 132, 104, 32, L"Обзор…", ButtonStyle::Primary)) {
+            if (uiState_.activeEdit == 3001) editSaveDir_ = uiState_.editBuffer;
+            uiState_.activeEdit = -1;
+            uiState_.editTarget = nullptr;
+            std::wstring picked;
+            if (BrowseForFolderDialog(hwnd_, StorageManager::ResolveSaveDir(s_), picked)) {
+                editSaveDir_ = picked;
+                s_.recording.saveDir = WideToUtf8(picked);
+                changed = true;
+            }
+        }
+        if (ui_->Button(21, x + w - 264, y + 132, 112, 32, L"Применить", ButtonStyle::Secondary)) {
+            if (uiState_.activeEdit == 3001) editSaveDir_ = uiState_.editBuffer;
+            uiState_.activeEdit = -1;
+            uiState_.editTarget = nullptr;
+            s_.recording.saveDir = Trim(WideToUtf8(editSaveDir_));
+            changed = true;
+        }
+        if (ui_->Button(2003, x + w - 144, y + 132, 124, 32, L"Открыть папку", ButtonStyle::Secondary)) {
             OpenFolder(StorageManager::ResolveSaveDir(s_));
         }
+        ui_->Text(x + 20, y + 150, w - 430, 18, L"Эта папка используется и для обычных записей, и для мгновенных/автоматических повторов; «Обзор…» сразу применяет выбор.", 11.0f,
+                  DWRITE_FONT_WEIGHT_NORMAL, kTextMuted);
         if (ui_->Toggle(11, x + 20, y + 174, inner, L"Организовать записи по играм", L"Отдельная папка для каждого процесса игры (определяется по активному окну)", s_.recording.organizeByGame)) {
             s_.recording.organizeByGame = !s_.recording.organizeByGame;
             changed = true;

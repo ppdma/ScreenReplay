@@ -611,6 +611,18 @@ LRESULT App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 HandleHotkeyCapture(wParam);
                 return 0;
             }
+            if (page_ == Page::Editor && uiState_.activeEdit == -1 && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                const UINT vk = static_cast<UINT>(wParam);
+                if (vk == 'Z') {
+                    if (shift) EditorRedo(); else EditorUndo();
+                    return 0;
+                }
+                if (vk == 'Y') {
+                    EditorRedo();
+                    return 0;
+                }
+            }
             if (uiState_.activeEdit != -1) {
                 input_.keys.push_back(static_cast<UINT>(wParam));
                 RequestRedraw();

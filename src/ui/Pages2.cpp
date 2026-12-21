@@ -613,15 +613,30 @@ void App::DrawSettingsPage(float x, float y, float w) {
     }
 
     {
-        const float ph = 132.0f;
+        const float ph = 182.0f;
         ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
         ui_->Text(x + 20, y + 12, inner, 20, L"Папки", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
-        ui_->Text(x + 20, y + 44, inner, 20, L"Записи: " + StorageManager::ResolveSaveDir(s_), 12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
-        ui_->Text(x + 20, y + 66, inner, 20, L"Настройки и журналы: " + DefaultDataDir(), 12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted);
+        ui_->Text(x + 20, y + 40, inner, 20, L"Записи и повторы: " + StorageManager::ResolveSaveDir(s_), 12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
+        ui_->Text(x + 20, y + 62, inner, 20, L"Настройки и журналы: " + DefaultDataDir(), 12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted);
         const float bw = (inner - 24.0f) / 3.0f;
         if (ui_->Button(7501, x + 20, y + 92, bw, 32, L"Открыть записи", ButtonStyle::Secondary)) OpenFolderPath(StorageManager::ResolveSaveDir(s_));
         if (ui_->Button(7502, x + 20 + bw + 12, y + 92, bw, 32, L"Открыть логи", ButtonStyle::Secondary)) OpenFolderPath(JoinPath(DefaultDataDir(), L"logs"));
         if (ui_->Button(7503, x + 20 + (bw + 12) * 2, y + 92, bw, 32, L"Открыть папку настроек", ButtonStyle::Secondary)) OpenFolderPath(DefaultDataDir());
+        if (ui_->Button(7504, x + 20, y + 136, 360, 32, L"Изменить папку записей и повторов…", ButtonStyle::Primary)) {
+            if (uiState_.activeEdit != -1) {
+                uiState_.activeEdit = -1;
+                uiState_.editTarget = nullptr;
+            }
+            std::wstring picked;
+            if (BrowseForFolderDialog(hwnd_, StorageManager::ResolveSaveDir(s_), picked)) {
+                editSaveDir_ = picked;
+                s_.recording.saveDir = WideToUtf8(picked);
+                ApplyCurrentSettings();
+                SetStatus(L"Папка записей и повторов изменена: " + StorageManager::ResolveSaveDir(s_), false);
+            }
+        }
+        ui_->Text(x + 396, y + 136, inner - 396, 34, L"Одна папка для обычных записей и всех повторов. Если поле пустое — используется Videos\\ScreenReplay.", 11.5f,
+                  DWRITE_FONT_WEIGHT_NORMAL, kTextMuted, DWRITE_TEXT_ALIGNMENT_LEADING, true);
         y += ph + 16.0f;
     }
 

@@ -22,7 +22,7 @@ struct ToolDef {
     int tool;
 };
 const ToolDef kTools[] = {{L"Выбор", -1}, {L"Текст", 0}, {L"Стрелка", 1}, {L"Прямоугольник", 2},
-                          {L"Овал", 3}, {L"Метка", 4}, {L"Размытие", 5}};
+                          {L"Овал", 3}, {L"Метка", 4}, {L"Размытие", 5}, {L"Зум", 6}};
 const double kEditorSpeeds[] = {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0};
 
 struct BoxPx {
@@ -58,6 +58,12 @@ BoxPx AnnotationBBoxPx(const ClipAnnotation& a, const D2D1_RECT_F& pr) {
             b.y = pr.top + static_cast<float>(std::min(a.y1, a.y2)) * H;
             b.w = static_cast<float>(std::fabs(a.x2 - a.x1)) * W;
             b.h = static_cast<float>(std::fabs(a.y2 - a.y1)) * H;
+            break;
+        }
+        case AnnotationType::Zoom: {
+            const float r = 0.05f * H;
+            const float cx = pr.left + static_cast<float>(a.x1) * W, cy = pr.top + static_cast<float>(a.y1) * H;
+            b.x = cx - r; b.y = cy - r; b.w = r * 2; b.h = r * 2;
             break;
         }
         case AnnotationType::Arrow: {
@@ -107,6 +113,18 @@ void DrawPreviewAnnotations(Ui& ui, const D2D1_RECT_F& pr, const ClipEditProject
         const float x2 = pr.left + static_cast<float>(a.x2) * W, y2 = pr.top + static_cast<float>(a.y2) * H;
         if (a.type == AnnotationType::Blur) continue;
         switch (a.type) {
+            case AnnotationType::Zoom: {
+                const float r = std::max(8.0f, 0.05f * H);
+                ui.StrokeEllipse(x1, y1, r, r, Rgba(255, 255, 255, 220), 1.5f);
+                ui.StrokeEllipse(x1, y1, r + 3.0f, r + 3.0f, kAccent, 2.0f);
+                ui.Line(x1 - r * 0.6f, y1, x1 + r * 0.6f, y1, Rgba(255, 255, 255, 220), 1.5f);
+                ui.Line(x1, y1 - r * 0.6f, x1, y1 + r * 0.6f, Rgba(255, 255, 255, 220), 1.5f);
+                const std::wstring lbl = FormatStrW(L"Зум %d%%", a.size);
+                ui.FillRect(x1 - 36.0f, y1 - r - 26.0f, 72.0f, 18.0f, Rgba(10, 12, 16, 175), 4.0f);
+                ui.Text(x1 - 36.0f, y1 - r - 26.0f, 72.0f, 18.0f, lbl, 10.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kAccentHover, DWRITE_TEXT_ALIGNMENT_CENTER,
+                        false, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                break;
+            }
             case AnnotationType::Text: {
                 const std::wstring text = Utf8ToWide(a.text);
                 if (text.empty()) break;
@@ -174,6 +192,21 @@ void DrawPreviewAnnotations(Ui& ui, const D2D1_RECT_F& pr, const ClipEditProject
             ui.StrokeRect(b.x - 2, b.y - 2, b.w + 4, b.h + 4, kAccentHover, 4.0f, 1.5f);
         }
     }
+    // Watermark preview (export renders it on top of all annotations with GDI+).
+    if (proj.watermarkEnabled) {
+        const std::wstring wm = Utf8ToWide(proj.watermarkText);
+        if (!wm.empty()) {
+            const float fs = std::max(6.0f, static_cast<float>(std::clamp(proj.watermarkSize, 10, 120)) * scale);
+            const float tw = static_cast<float>(wm.size()) * fs * 0.6f;
+            const float margin = std::max(4.0f, 24.0f * scale);
+            const float x = (proj.watermarkCorner == 1 || proj.watermarkCorner == 3) ? pr.right - margin - tw : pr.left + margin;
+            const float y = (proj.watermarkCorner == 2 || proj.watermarkCorner == 3) ? pr.bottom - margin - fs * 1.35f : pr.top + margin;
+            const int op = std::clamp(proj.watermarkOpacity, 0, 100);
+            const uint8_t alpha = static_cast<uint8_t>(op * 255 / 100);
+            ui.Text(x + 1.5f, y + 1.5f, tw + 8.0f, fs * 1.5f, wm, fs, DWRITE_FONT_WEIGHT_BOLD, Rgba(0, 0, 0, static_cast<uint8_t>(alpha / 2)));
+            ui.Text(x, y, tw + 8.0f, fs * 1.5f, wm, fs, DWRITE_FONT_WEIGHT_BOLD, Rgba(255, 255, 255, alpha));
+        }
+    }
 }
 
 }  // namespace
@@ -223,7 +256,20 @@ void App::OpenEditor(const std::wstring& videoPath) {
     }
     editorProject_.speed = std::clamp(editorProject_.speed, 0.25, 4.0);
     editorProject_.aspect = std::clamp(editorProject_.aspect, 0, 3);
-    for (auto& a : editorProject_.annotations) a.size = std::clamp(a.size, 8, 200);
+    editorProject_.watermarkCorner = std::clamp(editorProject_.watermarkCorner, 0, 3);
+    editorProject_.watermarkSize = std::clamp(editorProject_.watermarkSize, 10, 120);
+    editorProject_.watermarkOpacity = std::clamp(editorProject_.watermarkOpacity, 0, 100);
+    for (auto& a : editorProject_.annotations) {
+        if (a.type == AnnotationType::Zoom) {
+            a.size = std::clamp(a.size, 110, 400);
+            if (a.endSec <= a.startSec + 0.05) a.endSec = std::min(dur, a.startSec + 2.0);
+        } else {
+            a.size = std::clamp(a.size, 8, 200);
+        }
+    }
+    editorWatermarkText_ = Utf8ToWide(editorProject_.watermarkText);
+    editorUndo_.clear();
+    editorRedo_.clear();
 
     editorTrimStartText_ = FormatStrW(L"%.2f", editorProject_.trimStartSec);
     editorTrimEndText_ = FormatStrW(L"%.2f", editorProject_.trimEndSec);
@@ -279,6 +325,59 @@ void App::SaveEditorProject() {
     } else {
         SetStatus(err.empty() ? L"Не удалось сохранить проект" : err, true);
     }
+}
+
+void App::PushEditorUndo() {
+    if (editorSourcePath_.empty()) return;
+    editorUndo_.push_back(editorProject_);
+    if (editorUndo_.size() > 64) editorUndo_.erase(editorUndo_.begin());
+    editorRedo_.clear();
+}
+
+void App::EditorUndo() {
+    if (editorUndo_.empty()) return;
+    if (uiState_.activeEdit != -1) {
+        uiState_.activeEdit = -1;
+        uiState_.editTarget = nullptr;
+    }
+    editorRedo_.push_back(editorProject_);
+    editorProject_ = editorUndo_.back();
+    editorUndo_.pop_back();
+    editorSelected_ = -1;
+    editorFieldsLoadedFor_ = -2;
+    editorDragMode_ = 0;
+    editorDragIndex_ = -1;
+    editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
+    editorWatermarkText_ = Utf8ToWide(editorProject_.watermarkText);
+    editorFrameBmpTime_ = -1.0;
+    editorStripSource_.clear();
+    editorProjectDirty_ = true;
+    SaveEditorProject();
+    SetStatus(L"Действие отменено", false);
+    RequestRedraw();
+}
+
+void App::EditorRedo() {
+    if (editorRedo_.empty()) return;
+    if (uiState_.activeEdit != -1) {
+        uiState_.activeEdit = -1;
+        uiState_.editTarget = nullptr;
+    }
+    editorUndo_.push_back(editorProject_);
+    editorProject_ = editorRedo_.back();
+    editorRedo_.pop_back();
+    editorSelected_ = -1;
+    editorFieldsLoadedFor_ = -2;
+    editorDragMode_ = 0;
+    editorDragIndex_ = -1;
+    editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
+    editorWatermarkText_ = Utf8ToWide(editorProject_.watermarkText);
+    editorFrameBmpTime_ = -1.0;
+    editorStripSource_.clear();
+    editorProjectDirty_ = true;
+    SaveEditorProject();
+    SetStatus(L"Действие повторено", false);
+    RequestRedraw();
 }
 
 void App::EnsureEditorFrame() {
@@ -388,7 +487,7 @@ void App::DrawEditorPage(float x, float y, float w) {
     };
     auto commitEditorField = [&]() {
         const int ae = uiState_.activeEdit;
-        if (ae == 7801 || ae == 7803 || ae == 7804 || ae == 7805 || ae == 7806) {
+        if (ae == 7801 || ae == 7803 || ae == 7804 || ae == 7805 || ae == 7806 || ae == 7830) {
             if (uiState_.editTarget) *uiState_.editTarget = uiState_.editBuffer;
             uiState_.activeEdit = -1;
             uiState_.editTarget = nullptr;
@@ -423,6 +522,7 @@ void App::DrawEditorPage(float x, float y, float w) {
             else s = std::max(0.0, e - 0.1);
         }
         if (std::fabs(s - editorProject_.trimStartSec) > 1e-4 || std::fabs(e - editorProject_.trimEndSec) > 1e-4) {
+            PushEditorUndo();
             editorProject_.trimStartSec = s;
             editorProject_.trimEndSec = e;
             editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
@@ -438,6 +538,7 @@ void App::DrawEditorPage(float x, float y, float w) {
         if (uiState_.activeEdit != 7801) {
             const std::string t = WideToUtf8(editorTextValue_);
             if (t != a.text) {
+                PushEditorUndo();
                 a.text = t;
                 markDirty();
             }
@@ -447,6 +548,7 @@ void App::DrawEditorPage(float x, float y, float w) {
             if (!std::isfinite(st)) st = 0.0;
             st = std::clamp(st, 0.0, clipDur);
             if (std::fabs(st - a.startSec) > 1e-3) {
+                PushEditorUndo();
                 a.startSec = st;
                 markDirty();
             }
@@ -458,10 +560,20 @@ void App::DrawEditorPage(float x, float y, float w) {
             en = std::clamp(en, 0.0, clipDur);
             if (en > 0.0 && en < a.startSec) en = a.startSec;
             if (std::fabs(en - a.endSec) > 1e-3) {
+                PushEditorUndo();
                 a.endSec = en;
                 markDirty();
             }
             editorEndText_ = FormatStrW(L"%.2f", a.endSec);
+        }
+    };
+    auto syncWatermark = [&]() {
+        if (uiState_.activeEdit == 7830) return;
+        const std::string wt = WideToUtf8(editorWatermarkText_);
+        if (wt != editorProject_.watermarkText) {
+            PushEditorUndo();
+            editorProject_.watermarkText = wt;
+            markDirty();
         }
     };
 
@@ -497,6 +609,7 @@ void App::DrawEditorPage(float x, float y, float w) {
             loadSelectionFields();
             syncTrim();
             syncSelected();
+            syncWatermark();
             StartEditorExport();
         }
         if (ui_->Button(7704, x + w - 310, y + 17, 132, 36, L"Сохранить проект", ButtonStyle::Secondary)) {
@@ -504,6 +617,7 @@ void App::DrawEditorPage(float x, float y, float w) {
             loadSelectionFields();
             syncTrim();
             syncSelected();
+            syncWatermark();
             SaveEditorProject();
             SetStatus(L"Проект сохранён: " + FileNameOf(ClipProjectPath(editorSourcePath_)), false);
         }
@@ -528,12 +642,13 @@ void App::DrawEditorPage(float x, float y, float w) {
     const float trimY = trackTop + trackH + 30.0f;
     const float trimButtonsY = trimY + 64.0f;
     const float optionsY = trimButtonsY + 46.0f;
-    const float leftPanelH = (optionsY + 62.0f) - y;
+    const float leftPanelH = (optionsY + 104.0f) - y;
     editorPreviewRect_ = D2D1::RectF(px, py, px + pw, py + ph);
 
     loadSelectionFields();
     syncTrim();
     syncSelected();
+    syncWatermark();
     const double clipDur = std::max(0.05, editorProject_.OutputDurationSec());
     auto clipTimeNow = [&]() { return std::clamp(editorPlayheadSec_, 0.0, clipDur); };
     auto currentSourceTime = [&]() {
@@ -576,9 +691,20 @@ void App::DrawEditorPage(float x, float y, float w) {
                     a.size = 40;
                 } else if (t == AnnotationType::Blur) {
                     a.size = 28;
+                } else if (t == AnnotationType::Zoom) {
+                    const double outDur = editorProject_.OutputDurationSec();
+                    const double now = clipTimeNow();
+                    a.size = 150;
+                    a.startSec = std::clamp(now, 0.0, std::max(0.0, outDur - 2.0));
+                    a.endSec = std::min(outDur, a.startSec + 2.0);
+                    if (a.endSec <= a.startSec + 0.1) {
+                        a.startSec = 0.0;
+                        a.endSec = std::max(0.5, outDur);
+                    }
                 } else {
                     a.size = 36;
                 }
+                PushEditorUndo();
                 editorProject_.annotations.push_back(a);
                 editorSelected_ = static_cast<int>(editorProject_.annotations.size()) - 1;
                 editorFieldsLoadedFor_ = -2;
@@ -589,7 +715,7 @@ void App::DrawEditorPage(float x, float y, float w) {
                 editorDragOrigY1_ = ny;
                 editorDragOrigX2_ = nx;
                 editorDragOrigY2_ = ny;
-                if (t == AnnotationType::Text || t == AnnotationType::Marker) {
+                if (t == AnnotationType::Text || t == AnnotationType::Marker || t == AnnotationType::Zoom) {
                     editorTool_ = -1;
                     editorDragMode_ = 0;
                 } else {
@@ -607,6 +733,7 @@ void App::DrawEditorPage(float x, float y, float w) {
                     }
                 }
                 if (hit >= 0) {
+                    PushEditorUndo();
                     editorSelected_ = hit;
                     editorFieldsLoadedFor_ = -2;
                     editorDragMode_ = 2;
@@ -669,6 +796,7 @@ void App::DrawEditorPage(float x, float y, float w) {
                     const float dyPx = static_cast<float>(std::fabs(a.y2 - a.y1)) * ph;
                     if (dxPx < 6.0f && dyPx < 6.0f) {
                         editorProject_.annotations.erase(editorProject_.annotations.begin() + idx);
+                        if (!editorUndo_.empty()) editorUndo_.pop_back();  // discard the no-op creation snapshot
                         editorSelected_ = -1;
                         editorFieldsLoadedFor_ = -2;
                         editorDragIndex_ = -1;
@@ -688,7 +816,9 @@ void App::DrawEditorPage(float x, float y, float w) {
     EnsureEditorFrame();
     ui_->FillRect(px, py, pw, ph, Rgb(8, 10, 14), 6.0f);
     if (ID2D1Bitmap* bmp = ThumbBitmap(editorFrameBmpPath_)) {
-        ui_->DrawImageRect(bmp, static_cast<float>(cropNX), static_cast<float>(cropNY), static_cast<float>(cropNW), static_cast<float>(cropNH), px, py, pw, ph);
+        const ClipViewRect zview = ComputeClipView(editorProject_, clipTimeNow(), cropNX, cropNY, cropNW, cropNH);
+        ui_->DrawImageRect(bmp, static_cast<float>(zview.x), static_cast<float>(zview.y), static_cast<float>(zview.w), static_cast<float>(zview.h), px, py,
+                           pw, ph);
     } else {
         ui_->Text(px + 12, py + ph * 0.5f - 12, pw - 24, 24, L"Кадр предпросмотра недоступен", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted,
                   DWRITE_TEXT_ALIGNMENT_CENTER, false, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -745,6 +875,7 @@ void App::DrawEditorPage(float x, float y, float w) {
                 ui_->SetConsumeClick();
                 commitEditorField();
                 syncTrim();
+                PushEditorUndo();
                 editorDragMode_ = (d0 <= d1) ? 4 : 5;
                 trimFromX(editorDragMode_ == 4, mx);
             } else {
@@ -831,6 +962,7 @@ void App::DrawEditorPage(float x, float y, float w) {
             syncTrim();
             const double newStart = std::clamp(currentSourceTime(), 0.0, dur - 0.05);
             if (newStart < editorProject_.trimEndSec - 0.05) {
+                PushEditorUndo();
                 editorProject_.trimStartSec = newStart;
                 editorTrimStartText_ = FormatStrW(L"%.2f", newStart);
                 editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
@@ -842,6 +974,7 @@ void App::DrawEditorPage(float x, float y, float w) {
             syncTrim();
             const double newEnd = std::clamp(currentSourceTime(), editorProject_.trimStartSec + 0.05, dur);
             if (newEnd > editorProject_.trimStartSec + 0.05) {
+                PushEditorUndo();
                 editorProject_.trimEndSec = newEnd;
                 editorTrimEndText_ = FormatStrW(L"%.2f", newEnd);
                 editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
@@ -857,6 +990,8 @@ void App::DrawEditorPage(float x, float y, float w) {
         if (newSpeedIdx != speedIdx && newSpeedIdx >= 0 && newSpeedIdx < 9) {
             commitEditorField();
             syncSelected();
+            syncWatermark();
+            PushEditorUndo();
             editorProject_.speed = kEditorSpeeds[newSpeedIdx];
             editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
             markDirty();
@@ -868,24 +1003,39 @@ void App::DrawEditorPage(float x, float y, float w) {
         if (newAspectIdx != aspectIdx && newAspectIdx >= 0 && newAspectIdx < 4) {
             commitEditorField();
             syncSelected();
+            syncWatermark();
+            PushEditorUndo();
             editorProject_.aspect = newAspectIdx;
             markDirty();
             RequestRedraw();
         }
+        if (ui_->Toggle(7822, contentX, optionsY + 58.0f, contentW, L"Сохранять тон звука при смене скорости", L"", editorProject_.preservePitch)) {
+            PushEditorUndo();
+            editorProject_.preservePitch = !editorProject_.preservePitch;
+            markDirty();
+        }
     }
 
     // ----- Right: inspector --------------------------------------------------------------------
-    const float inspH = 600.0f;
+    const float inspH = editorProject_.watermarkEnabled ? 880.0f : 660.0f;
     ui_->Panel(inspX, y, inspW, inspH, kPanel, kBorder, 12.0f);
     {
         const float ix = inspX + 16.0f, iw = inspW - 32.0f;
         float iy = y + 14.0f;
         ui_->Text(ix, iy, iw, 20, L"Аннотации", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
+        if (ui_->Button(7713, inspX + inspW - 84.0f, y + 9.0f, 34.0f, 28.0f, L"↶", ButtonStyle::Secondary, !editorUndo_.empty())) {
+            EditorUndo();
+            return;
+        }
+        if (ui_->Button(7714, inspX + inspW - 44.0f, y + 9.0f, 34.0f, 28.0f, L"↷", ButtonStyle::Secondary, !editorRedo_.empty())) {
+            EditorRedo();
+            return;
+        }
         iy += 28.0f;
         ui_->Text(ix, iy, iw, 18, L"Инструмент", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
         iy += 22.0f;
         const float tbw = (iw - 8.0f) * 0.5f;
-        for (int i = 0; i < 7; ++i) {
+        for (int i = 0; i < 8; ++i) {
             const float bx = ix + (i % 2) * (tbw + 8.0f);
             const float by = iy + (i / 2) * 34.0f;
             const bool active = editorTool_ == kTools[i].tool;
@@ -896,10 +1046,10 @@ void App::DrawEditorPage(float x, float y, float w) {
             }
         }
         iy += 4 * 34.0f + 4.0f;
-        ui_->Text(ix, iy, iw, 52,
-                  L"Выберите инструмент и кликните или протяните по кадру. В режиме «Выбор» аннотации перетаскиваются, а клик по пустому месту перематывает клип.",
+        ui_->Text(ix, iy, iw, 68,
+                  L"Выберите инструмент и кликните или протяните по кадру. В режиме «Выбор» аннотации перетаскиваются, а клик по пустому месту перематывает клип. Отмена/повтор — Ctrl+Z / Ctrl+Y или кнопки ↶ ↷.",
                   11.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        iy += 56.0f;
+        iy += 72.0f;
         // Colour palette.
         ui_->Text(ix, iy + 1, 44, 20, L"Цвет:", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
         const uint32_t curColor = (editorSelected_ >= 0 && editorSelected_ < static_cast<int>(editorProject_.annotations.size()))
@@ -917,6 +1067,7 @@ void App::DrawEditorPage(float x, float y, float w) {
             if (ui_->ClickRect(cx - 13.0f, cy - 13.0f, 26.0f, 26.0f)) {
                 editorDefaultColor_ = kEditorColors[c];
                 if (editorSelected_ >= 0 && editorSelected_ < static_cast<int>(editorProject_.annotations.size())) {
+                    PushEditorUndo();
                     editorProject_.annotations[editorSelected_].color = kEditorColors[c];
                     markDirty();
                 }
@@ -934,8 +1085,14 @@ void App::DrawEditorPage(float x, float y, float w) {
                 ui_->Edit(7801, ix, iy, iw, L"Текст / подпись", editorTextValue_, L"текст");
                 iy += 58.0f;
             }
-            const int newSize = ui_->Stepper(7810, ix, iy + 3.0f, iw, a.type == AnnotationType::Blur ? L"Размер блока" : L"Размер", a.size, 8, 120, 4, L" px");
+            int newSize = a.size;
+            if (a.type == AnnotationType::Zoom) {
+                newSize = ui_->Stepper(7810, ix, iy + 3.0f, iw, L"Зум", a.size, 110, 400, 10, L" %");
+            } else {
+                newSize = ui_->Stepper(7810, ix, iy + 3.0f, iw, a.type == AnnotationType::Blur ? L"Размер блока" : L"Размер", a.size, 8, 120, 4, L" px");
+            }
             if (newSize != a.size) {
+                PushEditorUndo();
                 a.size = newSize;
                 markDirty();
             }
@@ -945,6 +1102,7 @@ void App::DrawEditorPage(float x, float y, float w) {
             ui_->Edit(7804, ix + ew + 10.0f, iy, ew, L"Конец, с (0 = конец)", editorEndText_, L"0");
             iy += 60.0f;
             if (ui_->Button(7711, ix, iy, iw, 32, L"Удалить аннотацию", ButtonStyle::Danger)) {
+                PushEditorUndo();
                 editorProject_.annotations.erase(editorProject_.annotations.begin() + editorSelected_);
                 editorSelected_ = -1;
                 editorFieldsLoadedFor_ = -2;
@@ -966,6 +1124,7 @@ void App::DrawEditorPage(float x, float y, float w) {
         iy += 24.0f;
         if (!editorProject_.annotations.empty()) {
             if (ui_->Button(7712, ix, iy, iw, 30, L"Удалить все аннотации", ButtonStyle::Secondary, true, 12.5f)) {
+                PushEditorUndo();
                 editorProject_.annotations.clear();
                 editorSelected_ = -1;
                 editorFieldsLoadedFor_ = -2;
@@ -973,6 +1132,44 @@ void App::DrawEditorPage(float x, float y, float w) {
                 editorDragIndex_ = -1;
                 markDirty();
             }
+        }
+        // Watermark controls.
+        iy += 10.0f;
+        ui_->FillRect(ix, iy, iw, 1.0f, kBorder);
+        iy += 10.0f;
+        if (ui_->Toggle(7835, ix, iy, iw, L"Водяной знак", L"Текст поверх видео во всех кадрах", editorProject_.watermarkEnabled)) {
+            PushEditorUndo();
+            editorProject_.watermarkEnabled = !editorProject_.watermarkEnabled;
+            markDirty();
+        }
+        iy += 54.0f;
+        if (editorProject_.watermarkEnabled) {
+            ui_->Edit(7830, ix, iy, iw, L"Текст водяного знака", editorWatermarkText_, L"ScreenReplay");
+            iy += 58.0f;
+            static const wchar_t* kCorners[] = {L"Сверху слева", L"Сверху справа", L"Снизу слева", L"Снизу справа"};
+            const std::vector<std::wstring> cornerOpts = {kCorners[0], kCorners[1], kCorners[2], kCorners[3]};
+            const int oldCorner = std::clamp(editorProject_.watermarkCorner, 0, 3);
+            const int newCorner = ui_->Combo(7831, ix, iy, iw, L"Положение", cornerOpts, oldCorner);
+            if (newCorner != oldCorner) {
+                PushEditorUndo();
+                editorProject_.watermarkCorner = newCorner;
+                markDirty();
+            }
+            iy += 58.0f;
+            const int newWmSize = ui_->Stepper(7832, ix, iy + 3.0f, iw, L"Размер", editorProject_.watermarkSize, 12, 96, 4, L" px");
+            if (newWmSize != editorProject_.watermarkSize) {
+                PushEditorUndo();
+                editorProject_.watermarkSize = newWmSize;
+                markDirty();
+            }
+            iy += 38.0f;
+            const int newWmOpacity = ui_->Stepper(7833, ix, iy + 3.0f, iw, L"Прозрачность", editorProject_.watermarkOpacity, 10, 100, 10, L" %");
+            if (newWmOpacity != editorProject_.watermarkOpacity) {
+                PushEditorUndo();
+                editorProject_.watermarkOpacity = newWmOpacity;
+                markDirty();
+            }
+            iy += 38.0f;
         }
     }
 

@@ -29,6 +29,10 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/samplefmt.h>
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
+#include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
@@ -185,6 +189,8 @@ void DrawOneAnnotation(Gdiplus::Graphics& g, const ClipAnnotation& a, int width,
             DrawArrow(g, x1, y1, x2, y2, std::max(2.0f, sizePx * 0.16f), a.color);
             return;
         }
+        case AnnotationType::Zoom:
+            return;
         case AnnotationType::Marker: {
             const float radius = std::max(10.0f * scale, sizePx * 0.75f);
             Gdiplus::SolidBrush shadow(Gdiplus::Color(120, 0, 0, 0));
@@ -229,10 +235,18 @@ struct AudioTrackDecoder {
     double timeBase = 1.0;
     double lastEndSec = 0.0;
     double speed = 1.0;
-    std::vector<float> pcm;   // pending 48 kHz stereo float frames (only when speed != 1)
-    double srcPos = 0.0;      // next source frame position in pcm
+    bool preservePitch = false;
+    std::vector<float> pcm;   // pending 48 kHz stereo float frames (varispeed fallback)
+    double srcPos = 0.0;
+    AVFilterGraph* fg = nullptr;
+    AVFilterContext* fsrc = nullptr;
+    AVFilterContext* fsink = nullptr;
+    bool atempoTried = false;
+    bool useAtempo = false;
+    int64_t inSamples = 0;
 
     ~AudioTrackDecoder() {
+        if (fg) avfilter_graph_free(&fg);
         if (swr) swr_free(&swr);
         if (dec) avcodec_free_context(&dec);
     }
@@ -288,14 +302,99 @@ void DrainSpeed(AudioTrackDecoder& t, bool flush) {
     }
 }
 
+void PullAtempo(AudioTrackDecoder& t) {
+    if (!t.fsink) return;
+    AVFrame* out = av_frame_alloc();
+    if (!out) return;
+    for (;;) {
+        const int r = av_buffersink_get_frame(t.fsink, out);
+        if (r < 0) break;
+        if (out->nb_samples > 0 && out->format == AV_SAMPLE_FMT_FLT) FeedAac(t, reinterpret_cast<const float*>(out->data[0]), out->nb_samples);
+        av_frame_unref(out);
+    }
+    av_frame_free(&out);
+}
+
+// Builds abuffer -> atempo... -> abuffersink chain. atempo preserves pitch; factors are chained to keep each in [0.5, 2].
+bool InitAtempo(AudioTrackDecoder& t, double speed) {
+    if (t.atempoTried) return t.useAtempo;
+    t.atempoTried = true;
+    if (!(speed >= 0.25 && speed <= 4.0) || std::fabs(speed - 1.0) < 1e-6) return false;
+    std::vector<double> factors;
+    double rem = speed;
+    while (rem < 0.5 - 1e-9) {
+        factors.push_back(0.5);
+        rem /= 0.5;
+    }
+    while (rem > 2.0 + 1e-9) {
+        factors.push_back(2.0);
+        rem /= 2.0;
+    }
+    factors.push_back(rem);
+    AVFilterGraph* fg = avfilter_graph_alloc();
+    if (!fg) return false;
+    const std::string srcArgs = "sample_rate=48000:sample_fmt=flt:channel_layout=stereo:time_base=1/48000";
+    if (avfilter_graph_create_filter(&t.fsrc, avfilter_get_by_name("abuffer"), "in", srcArgs.c_str(), nullptr, fg) < 0 ||
+        avfilter_graph_create_filter(&t.fsink, avfilter_get_by_name("abuffersink"), "out", nullptr, nullptr, fg) < 0) {
+        avfilter_graph_free(&fg);
+        return false;
+    }
+    AVFilterContext* prev = t.fsrc;
+    for (double fac : factors) {
+        AVFilterContext* f = avfilter_graph_alloc_filter(fg, avfilter_get_by_name("atempo"), nullptr);
+        if (!f || av_opt_set_double(f->priv, "tempo", fac, 0) < 0 || avfilter_init_str(f, nullptr) < 0) {
+            avfilter_graph_free(&fg);
+            return false;
+        }
+        if (avfilter_link(prev, 0, f, 0) < 0) {
+            avfilter_graph_free(&fg);
+            return false;
+        }
+        prev = f;
+    }
+    if (avfilter_link(prev, 0, t.fsink, 0) < 0 || avfilter_graph_config(fg, nullptr) < 0) {
+        avfilter_graph_free(&fg);
+        return false;
+    }
+    t.fg = fg;
+    t.useAtempo = true;
+    SR_INFO("clip export: audio track %d uses atempo time-stretch (%.2fx, %zu stage(s))", t.trackId, speed, factors.size());
+    return true;
+}
+
 void HandlePcm(AudioTrackDecoder& t, const float* data, int frames) {
     if (frames <= 0) return;
     if (t.speed == 1.0) {
         FeedAac(t, data, frames);
         return;
     }
+    if (t.preservePitch && InitAtempo(t, t.speed)) {
+        AVFrame* f = av_frame_alloc();
+        if (!f) return;
+        f->nb_samples = frames;
+        f->format = AV_SAMPLE_FMT_FLT;
+        f->sample_rate = 48000;
+        av_channel_layout_default(&f->ch_layout, 2);
+        f->pts = t.inSamples;
+        if (av_frame_get_buffer(f, 0) < 0) {
+            av_frame_free(&f);
+            return;
+        }
+        std::memcpy(f->data[0], data, static_cast<size_t>(frames) * 2 * sizeof(float));
+        t.inSamples += frames;
+        const int r = av_buffersrc_add_frame_flags(t.fsrc, f, 0);
+        av_frame_free(&f);
+        if (r >= 0) PullAtempo(t);
+        return;
+    }
     t.pcm.insert(t.pcm.end(), data, data + static_cast<size_t>(frames) * 2);
     DrainSpeed(t, false);
+}
+
+void FlushAtempo(AudioTrackDecoder& t) {
+    if (!t.useAtempo || !t.fsrc) return;
+    av_buffersrc_add_frame_flags(t.fsrc, nullptr, 0);
+    PullAtempo(t);
 }
 
 void EncodeAudioFrame(AudioTrackDecoder& t, AVFrame* frame, double startSec, double endSec) {
@@ -340,8 +439,8 @@ void EncodeAudioFrame(AudioTrackDecoder& t, AVFrame* frame, double startSec, dou
     if (got > 0) HandlePcm(t, out.data(), got);
 }
 
-bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double endSec, double speed, int bitrateKbps, std::vector<DecodedAudio>& out,
-                          std::string* err) {
+bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double endSec, double speed, bool preservePitch, int bitrateKbps,
+                          std::vector<DecodedAudio>& out, std::string* err) {
     AVFormatContext* fmt = nullptr;
     if (!OpenInput(inputPath, &fmt, err)) return false;
     std::vector<std::unique_ptr<AudioTrackDecoder>> tracks;
@@ -355,6 +454,7 @@ bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double
         t->streamIndex = static_cast<int>(i);
         t->trackId = trackId++;
         t->speed = speed;
+        t->preservePitch = preservePitch;
         t->dec = avcodec_alloc_context3(codec);
         if (!t->dec || avcodec_parameters_to_context(t->dec, st->codecpar) < 0 || avcodec_open2(t->dec, codec, nullptr) < 0) {
             SR_WARN("clip export: cannot open audio decoder for stream %u", i);
@@ -411,7 +511,10 @@ bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double
             const int got = swr_convert(tr->swr, outPtrs, outCap, nullptr, 0);
             if (got > 0) HandlePcm(*tr, out.data(), got);
         }
-        if (tr->speed != 1.0) DrainSpeed(*tr, true);
+        if (tr->speed != 1.0) {
+            if (tr->useAtempo) FlushAtempo(*tr);
+            else DrainSpeed(*tr, true);
+        }
         tr->enc->Flush([&tr](Packet&& p) { tr->packets.push_back(std::move(p)); });
     }
     if (pkt) av_packet_free(&pkt);
@@ -534,6 +637,7 @@ const char* AnnotationTypeKey(AnnotationType t) {
         case AnnotationType::Ellipse: return "ellipse";
         case AnnotationType::Marker: return "marker";
         case AnnotationType::Blur: return "blur";
+        case AnnotationType::Zoom: return "zoom";
     }
     return "text";
 }
@@ -546,6 +650,7 @@ std::wstring AnnotationTypeLabel(AnnotationType t) {
         case AnnotationType::Ellipse: return L"Овал";
         case AnnotationType::Marker: return L"Метка с номером";
         case AnnotationType::Blur: return L"Размытие (пикселизация)";
+        case AnnotationType::Zoom: return L"Плавный зум";
     }
     return L"Аннотация";
 }
@@ -557,6 +662,7 @@ bool AnnotationTypeFromKey(const std::string& key, AnnotationType& out) {
     else if (key == "ellipse") out = AnnotationType::Ellipse;
     else if (key == "marker") out = AnnotationType::Marker;
     else if (key == "blur") out = AnnotationType::Blur;
+    else if (key == "zoom") out = AnnotationType::Zoom;
     else return false;
     return true;
 }
@@ -604,15 +710,56 @@ void ClipCropGeometry(int aspect, int srcWidth, int srcHeight, int& outWidth, in
     if (normH) *normH = ch;
 }
 
+ClipViewRect ComputeClipView(const ClipEditProject& p, double clipTimeSec, double baseX, double baseY, double baseW, double baseH) {
+    ClipViewRect v{baseX, baseY, baseW, baseH};
+    if (baseW <= 0.0 || baseH <= 0.0) return v;
+    double bestEnv = 0.0, bestFactor = 1.0, bestX = baseX + baseW * 0.5, bestY = baseY + baseH * 0.5;
+    const double bcx = baseX + baseW * 0.5, bcy = baseY + baseH * 0.5;
+    for (const ClipAnnotation& a : p.annotations) {
+        if (a.type != AnnotationType::Zoom) continue;
+        if (a.endSec <= a.startSec + 1e-3) continue;
+        if (clipTimeSec < a.startSec || clipTimeSec > a.endSec) continue;
+        const double t = (clipTimeSec - a.startSec) / (a.endSec - a.startSec);
+        auto smooth = [](double u) { u = std::clamp(u, 0.0, 1.0); return u * u * (3.0 - 2.0 * u); };
+        const double env = std::min(smooth(t / 0.25), smooth((1.0 - t) / 0.25));
+        if (env <= 1e-5 || env <= bestEnv) continue;
+        const double factor = std::clamp(a.size / 100.0, 1.05, 4.0);
+        const double px = baseX + std::clamp(a.x1, 0.0, 1.0) * baseW;
+        const double py = baseY + std::clamp(a.y1, 0.0, 1.0) * baseH;
+        bestEnv = env;
+        bestFactor = 1.0 + (factor - 1.0) * env;
+        // The view moves from the frame centre towards the focus point as the zoom grows.
+        const double k = (bestFactor - 1.0) / std::max(1e-6, factor - 1.0);
+        bestX = bcx + (px - bcx) * k;
+        bestY = bcy + (py - bcy) * k;
+    }
+    if (bestEnv <= 1e-5) return v;
+    const double vw = baseW / bestFactor, vh = baseH / bestFactor;
+    const double hx = vw * 0.5, hy = vh * 0.5;
+    const double cx = std::clamp(bestX, baseX + hx, baseX + baseW - hx);
+    const double cy = std::clamp(bestY, baseY + hy, baseY + baseH - hy);
+    v.x = cx - hx;
+    v.y = cy - hy;
+    v.w = vw;
+    v.h = vh;
+    return v;
+}
+
 std::wstring ClipProjectPath(const std::wstring& videoPath) { return videoPath + L".sred.json"; }
 
 std::string ClipProjectToJson(const ClipEditProject& p) {
     Json j = Json::Object();
-    j.Set("version", 2);
+    j.Set("version", 3);
     j.Set("trimStartSec", p.trimStartSec);
     j.Set("trimEndSec", p.trimEndSec);
     j.Set("speed", std::clamp(p.speed, 0.25, 4.0));
+    j.Set("preservePitch", p.preservePitch);
     j.Set("aspect", std::clamp(p.aspect, 0, 3));
+    j.Set("watermarkEnabled", p.watermarkEnabled);
+    j.Set("watermarkText", p.watermarkText);
+    j.Set("watermarkCorner", std::clamp(p.watermarkCorner, 0, 3));
+    j.Set("watermarkSize", std::clamp(p.watermarkSize, 10, 120));
+    j.Set("watermarkOpacity", std::clamp(p.watermarkOpacity, 0, 100));
     Json arr = Json::Array();
     for (const ClipAnnotation& a : p.annotations) {
         Json o = Json::Object();
@@ -644,7 +791,13 @@ bool ClipProjectFromJson(const std::string& json, ClipEditProject& p, std::strin
     out.trimEndSec = std::max(0.0, j.GetDouble("trimEndSec", 0.0));
     if (out.trimEndSec > 0.0 && out.trimEndSec < out.trimStartSec) std::swap(out.trimStartSec, out.trimEndSec);
     out.speed = std::clamp(j.GetDouble("speed", 1.0), 0.25, 4.0);
+    out.preservePitch = j.GetBool("preservePitch", true);
     out.aspect = std::clamp(j.GetInt("aspect", 0), 0, 3);
+    out.watermarkEnabled = j.GetBool("watermarkEnabled", false);
+    out.watermarkText = j.GetString("watermarkText", "ScreenReplay");
+    out.watermarkCorner = std::clamp(j.GetInt("watermarkCorner", 3), 0, 3);
+    out.watermarkSize = std::clamp(j.GetInt("watermarkSize", 28), 10, 120);
+    out.watermarkOpacity = std::clamp(j.GetInt("watermarkOpacity", 70), 0, 100);
     if (const Json* arr = j.Find("annotations")) {
         if (arr->IsArray()) {
             for (const Json& o : arr->Items()) {
@@ -662,6 +815,13 @@ bool ClipProjectFromJson(const std::string& json, ClipEditProject& p, std::strin
                 a.size = std::clamp(o.GetInt("size", 36), 8, 200);
                 out.annotations.push_back(std::move(a));
             }
+        }
+    }
+    for (auto& a : out.annotations) {
+        if (a.type == AnnotationType::Zoom) {
+            a.startSec = std::max(0.0, a.startSec);
+            a.endSec = std::max(a.startSec + 0.1, a.endSec > 0.0 ? a.endSec : a.startSec + 2.0);
+            a.size = std::clamp(a.size, 110, 400);
         }
     }
     p = std::move(out);
@@ -781,11 +941,36 @@ void DrawAnnotationsBgra(uint8_t* bgra, int width, int height, int stride, const
             continue;
         }
         if (a.type == AnnotationType::Blur) continue;
+        if (a.type == AnnotationType::Zoom) continue;
         if (isMarker) {
             DrawOneAnnotation(g, a, width, height, markerIndex);
             ++markerIndex;
         } else {
             DrawOneAnnotation(g, a, width, height, 0);
+        }
+    }
+    // Watermark (always on top of annotations).
+    if (p.watermarkEnabled) {
+        const std::wstring wm = Utf8ToWide(p.watermarkText);
+        if (!wm.empty()) {
+            const float W = static_cast<float>(width), H = static_cast<float>(height);
+            const float sc = H / 1080.0f;
+            const float fs = std::max(8.0f, static_cast<float>(std::clamp(p.watermarkSize, 10, 120)) * sc);
+            Gdiplus::Font font(L"Segoe UI", fs, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::StringFormat sf;
+            sf.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf.SetLineAlignment(Gdiplus::StringAlignmentNear);
+            sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            Gdiplus::RectF bounds;
+            g.MeasureString(wm.c_str(), static_cast<INT>(wm.size()), &font, Gdiplus::RectF(0, 0, W * 4, H * 4), &sf, &bounds);
+            const float margin = std::max(8.0f, 24.0f * sc);
+            const float bx = (p.watermarkCorner == 1 || p.watermarkCorner == 3) ? W - margin - bounds.Width : margin;
+            const float by = (p.watermarkCorner == 2 || p.watermarkCorner == 3) ? H - margin - bounds.Height : margin;
+            const BYTE alpha = static_cast<BYTE>(static_cast<int>(std::clamp(p.watermarkOpacity, 0, 100)) * 255 / 100);
+            Gdiplus::SolidBrush shadow(Gdiplus::Color(static_cast<BYTE>(alpha / 2), 0, 0, 0));
+            g.DrawString(wm.c_str(), static_cast<INT>(wm.size()), &font, Gdiplus::PointF(bx + 2.0f * sc, by + 2.0f * sc), &sf, &shadow);
+            Gdiplus::SolidBrush fg(Gdiplus::Color(alpha, 255, 255, 255));
+            g.DrawString(wm.c_str(), static_cast<INT>(wm.size()), &font, Gdiplus::PointF(bx, by), &sf, &fg);
         }
     }
     g.Flush(Gdiplus::FlushIntentionSync);
@@ -818,6 +1003,10 @@ bool AnnotationContainsPoint(const ClipAnnotation& a, double nx, double ny, doub
             // Generous hit area: inside the ellipse scaled by 1.25.
             const double dx = (ax - cx) / (rx * 1.25), dy = (ay - cy) / (ry * 1.25);
             return dx * dx + dy * dy <= 1.0;
+        }
+        case AnnotationType::Zoom: {
+            const double dx = ax - x1, dy = ay - y1;
+            return dx * dx + dy * dy <= 0.05 * 0.05;
         }
         case AnnotationType::Arrow: {
             const double dx = x2 - x1, dy = y2 - y1;
@@ -875,7 +1064,7 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
     // 1) Audio: decode all source audio streams and re-encode to AAC tracks (with varispeed when speed != 1).
     std::vector<DecodedAudio> audio;
     std::string aerr;
-    if (!EncodeAllAudioTracks(req.inputPath, proj.trimStartSec, proj.trimEndSec, proj.speed, 192, audio, &aerr)) return fail(L"Ошибка обработки звука: " + Utf8ToWide(aerr));
+    if (!EncodeAllAudioTracks(req.inputPath, proj.trimStartSec, proj.trimEndSec, proj.speed, proj.preservePitch, 192, audio, &aerr)) return fail(L"Ошибка обработки звука: " + Utf8ToWide(aerr));
     size_t audioPacketsTotal = 0;
     for (const auto& a : audio) audioPacketsTotal += a.packets.size();
     SR_INFO("clip export: %dx%d (source %dx%d) @ %d fps, %.2f s out (%.2f s source, speed %.2fx, aspect %d), %d frames, %zu audio track(s), %zu audio packets",
@@ -954,8 +1143,10 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
 
     const int srcRowPitch = (srcW * 4 + 255) & ~255;
     const int outRowPitch = (W * 4 + 255) & ~255;
+    bool hasZoom = false;
+    for (const auto& a : proj.annotations) if (a.type == AnnotationType::Zoom) hasZoom = true;
     std::vector<uint8_t> fullBgra(static_cast<size_t>(srcRowPitch) * srcH);
-    std::vector<uint8_t> croppedBgra(cropped ? static_cast<size_t>(outRowPitch) * H : 0);
+    std::vector<uint8_t> croppedBgra((cropped || hasZoom) ? static_cast<size_t>(outRowPitch) * H : 0);
     std::vector<size_t> audioNext(audio.size(), 0);
 
     struct FrameGuard {
@@ -1013,7 +1204,24 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
 
         uint8_t* frameBgra = fullBgra.data();
         int frameStride = srcRowPitch;
-        if (cropped) {
+        const ClipViewRect view = ComputeClipView(proj, i * frameDt, cropX, cropY, cropW, cropH);
+        const bool zoomed = std::fabs(view.w - cropW) > 1e-6 || std::fabs(view.h - cropH) > 1e-6 || std::fabs(view.x - cropX) > 1e-6 ||
+                            std::fabs(view.y - cropY) > 1e-6;
+        if (zoomed) {
+            // Smooth zoom: resample the visible source sub-rectangle into the output frame with GDI+.
+            GdiplusToken();
+            Gdiplus::Bitmap srcBmp(srcW, srcH, srcRowPitch, PixelFormat32bppARGB, fullBgra.data());
+            Gdiplus::Bitmap dstBmp(W, H, outRowPitch, PixelFormat32bppARGB, croppedBgra.data());
+            if (srcBmp.GetLastStatus() != Gdiplus::Ok || dstBmp.GetLastStatus() != Gdiplus::Ok) return fail(L"Не удалось подготовить буфер зума");
+            Gdiplus::Graphics zg(&dstBmp);
+            zg.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+            zg.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            zg.DrawImage(&srcBmp, Gdiplus::RectF(0, 0, static_cast<float>(W), static_cast<float>(H)), static_cast<float>(view.x * srcW),
+                         static_cast<float>(view.y * srcH), static_cast<float>(view.w * srcW), static_cast<float>(view.h * srcH), Gdiplus::UnitPixel);
+            zg.Flush(Gdiplus::FlushIntentionSync);
+            frameBgra = croppedBgra.data();
+            frameStride = outRowPitch;
+        } else if (cropped) {
             const int cx0 = std::clamp(static_cast<int>(std::lround(cropX * srcW)), 0, srcW - W);
             const int cy0 = std::clamp(static_cast<int>(std::lround(cropY * srcH)), 0, srcH - H);
             for (int y = 0; y < H; ++y) {

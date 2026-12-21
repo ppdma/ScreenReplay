@@ -49,6 +49,12 @@ TEST_CASE(editor_project_roundtrip_and_activity) {
     p.trimEndSec = 4.5;
     p.speed = 0.5;
     p.aspect = static_cast<int>(ClipAspect::Vertical9x16);
+    p.preservePitch = false;
+    p.watermarkEnabled = true;
+    p.watermarkText = "MyWM";
+    p.watermarkCorner = 1;
+    p.watermarkSize = 36;
+    p.watermarkOpacity = 55;
     ClipAnnotation t;
     t.type = AnnotationType::Text;
     t.startSec = 0.5;
@@ -70,6 +76,12 @@ TEST_CASE(editor_project_roundtrip_and_activity) {
     CHECK_NEAR(q.speed, 0.5, 1e-9);
     CHECK_EQ(q.aspect, static_cast<int>(ClipAspect::Vertical9x16));
     CHECK_NEAR(q.OutputDurationSec(), 6.5, 1e-6);
+    CHECK(!q.preservePitch);
+    CHECK(q.watermarkEnabled);
+    CHECK_EQ(q.watermarkText, std::string("MyWM"));
+    CHECK_EQ(q.watermarkCorner, 1);
+    CHECK_EQ(q.watermarkSize, 36);
+    CHECK_EQ(q.watermarkOpacity, 55);
     CHECK_EQ(q.annotations.size(), static_cast<size_t>(2));
     CHECK(q.annotations[0].type == AnnotationType::Text);
     CHECK_EQ(q.annotations[0].text, std::string("Привет, мир"));
@@ -379,4 +391,134 @@ TEST_CASE(editor_export_speed_crop_blur_and_audio) {
     CHECK_EQ(info2.height, 360);  // source 4:5? aspect clamped to 3 (4:5) -> 288x360 for 640x360
     CHECK_EQ(info2.width, 288);
     CHECK_NEAR(info2.durationSec, 2.0, 0.2);  // 0.5 s source at 0.25x = 2 s
+}
+
+TEST_CASE(editor_zoom_view_watermark_and_project_fields) {
+    // ClipView: 16:9 base crop, zoom annotation focused on (0.25, 0.25) from t=0 to t=2, 200%.
+    ClipEditProject p;
+    ClipAnnotation z;
+    z.type = AnnotationType::Zoom;
+    z.startSec = 0.0;
+    z.endSec = 2.0;
+    z.x1 = 0.25;
+    z.y1 = 0.25;
+    z.size = 200;
+    p.annotations.push_back(z);
+
+    ClipViewRect base = ComputeClipView(p, 0.0, 0.0, 0.0, 1.0, 1.0);
+    CHECK_NEAR(base.x, 0.0, 1e-9);
+    CHECK_NEAR(base.w, 1.0, 1e-9);
+    ClipViewRect mid = ComputeClipView(p, 1.0, 0.0, 0.0, 1.0, 1.0);
+    CHECK_NEAR(mid.w, 0.5, 1e-6);              // 200% zoom -> half width
+    CHECK_NEAR(mid.h, 0.5, 1e-6);
+    CHECK_NEAR(mid.x + mid.w * 0.5, 0.25, 1e-6);  // focused point becomes the view centre
+    CHECK_NEAR(mid.y + mid.h * 0.5, 0.25, 1e-6);
+    CHECK(mid.x >= -1e-9 && mid.y >= -1e-9 && mid.x + mid.w <= 1.0 + 1e-9 && mid.y + mid.h <= 1.0 + 1e-9);
+    // Clamping at the edge: focus outside base stays inside.
+    p.annotations[0].x1 = 0.0;
+    p.annotations[0].y1 = 0.0;
+    ClipViewRect edge = ComputeClipView(p, 1.0, 0.0, 0.0, 1.0, 1.0);
+    CHECK_NEAR(edge.x, 0.0, 1e-6);
+    CHECK_NEAR(edge.y, 0.0, 1e-6);
+    // Outside the effect window the view returns to the base framing.
+    ClipViewRect after = ComputeClipView(p, 2.5, 0.0, 0.0, 1.0, 1.0);
+    CHECK_NEAR(after.w, 1.0, 1e-9);
+
+    // Watermark rendering changes pixels and respects the enabled flag.
+    const int W = 96, H = 54, stride = W * 4;
+    auto makeFrame = [&]() {
+        std::vector<uint8_t> f(static_cast<size_t>(stride) * H);
+        for (size_t i = 0; i < f.size(); i += 4) {
+            f[i] = 20; f[i + 1] = 20; f[i + 2] = 20; f[i + 3] = 255;
+        }
+        return f;
+    };
+    ClipEditProject wp;
+    wp.watermarkEnabled = false;
+    wp.watermarkText = "ScreenReplay";
+    auto frame = makeFrame();
+    const auto original = frame;
+    DrawAnnotationsBgra(frame.data(), W, H, stride, wp, 0.0);
+    CHECK(frame == original);
+    wp.watermarkEnabled = true;
+    wp.watermarkCorner = 3;
+    wp.watermarkSize = 18;
+    wp.watermarkOpacity = 100;
+    DrawAnnotationsBgra(frame.data(), W, H, stride, wp, 0.0);
+    size_t changed = 0;
+    for (size_t i = 0; i < frame.size(); i += 4) if (frame[i] != original[i] || frame[i + 1] != original[i + 1]) ++changed;
+    CHECK(changed > 20);
+    // Bottom-right corner should contain the watermark; top-left should stay untouched.
+    CHECK(frame[0] == original[0] && frame[1] == original[1] && frame[2] == original[2]);
+
+    // Z-axis JSON roundtrip for zoom annotation.
+    ClipEditProject zp;
+    zp.annotations.push_back(z);
+    std::string err;
+    ClipEditProject zq;
+    CHECK(ClipProjectFromJson(ClipProjectToJson(zp), zq, &err));
+    CHECK_EQ(zq.annotations.size(), static_cast<size_t>(1));
+    CHECK(zq.annotations[0].type == AnnotationType::Zoom);
+    CHECK_EQ(zq.annotations[0].size, 200);
+    CHECK_NEAR(zq.annotations[0].endSec, 2.0, 1e-6);
+}
+
+TEST_CASE(editor_export_zoom_watermark_and_pitch_preserving_speed) {
+    const std::wstring ff = FindFfmpeg();
+    const NvencInfo nv = NvEncoder::Probe();
+    if (ff.empty() || !nv.available || !nv.h264) {
+        std::printf("  (ffmpeg CLI or NVENC H.264 unavailable, skipping zoom/watermark export test)\n");
+        return;
+    }
+    EnsureDir(kEditorDir());
+    const std::wstring src = JoinPath(kEditorDir(), L"export_v3_src.mp4");
+    const std::wstring out = JoinPath(kEditorDir(), L"export_v3_out.mp4");
+    DeleteFileW(src.c_str());
+    DeleteFileW(out.c_str());
+    CHECK(MakeEditorTestVideo(src, 2.5));
+
+    ClipEditProject p;
+    p.trimStartSec = 0.0;
+    p.trimEndSec = 1.2;
+    p.speed = 1.5;
+    p.preservePitch = true;  // atempo time-stretch (falls back to varispeed if libavfilter rejects it)
+    p.watermarkEnabled = true;
+    p.watermarkText = "SR";
+    p.watermarkCorner = 3;
+    p.watermarkSize = 30;
+    p.watermarkOpacity = 90;
+    ClipAnnotation z;
+    z.type = AnnotationType::Zoom;
+    z.startSec = 0.0;
+    z.endSec = 1.2;
+    z.x1 = 0.5;
+    z.y1 = 0.5;
+    z.size = 160;
+    p.annotations.push_back(z);
+
+    ClipExportRequest req;
+    req.inputPath = src;
+    req.outputPath = out;
+    req.project = p;
+    req.codec = VideoCodec::H264;
+    req.bitrateMbps = 8;
+    req.preset = "P3";
+    ClipExportProgress progress;
+    std::wstring err;
+    CHECK(ExportClip(req, progress, &err));
+    if (!err.empty()) std::printf("  export error: %s\n", WideToUtf8(err).c_str());
+    CHECK(FileExists(out));
+    MediaRemuxer::MediaInfo info;
+    std::string merr;
+    CHECK(MediaRemuxer::Probe(out, info, &merr));
+    CHECK_EQ(info.width, 640);
+    CHECK_EQ(info.height, 360);
+    CHECK_NEAR(info.fps, 30.0, 0.2);
+    CHECK_NEAR(info.durationSec, 0.8, 0.15);  // 1.2 s / 1.5x = 0.8 s (AAC padding tolerance)
+    CHECK_EQ(info.audioTracks, 1);
+    const std::wstring frameBmp = JoinPath(kEditorDir(), L"export_v3_frame.bmp");
+    DeleteFileW(frameBmp.c_str());
+    CHECK(MediaRemuxer::ExtractThumbnail(out, frameBmp, 640, 0.4, &merr));
+    CHECK(FileExists(frameBmp));
+    DeleteFileW(frameBmp.c_str());
 }

@@ -21,6 +21,9 @@
 
 namespace sr::ui {
 
+// Native "select folder" dialog (IFileOpenDialog with FOS_PICKFOLDERS). Returns true and fills `out` on success.
+bool BrowseForFolderDialog(HWND owner, const std::wstring& initial, std::wstring& out);
+
 enum class Page {
     Home = 0,
     Record,
@@ -117,6 +120,9 @@ private:
     void EnsureEditorFrame();
     void StartEditorExport();
     void PollEditorExport();
+    void PushEditorUndo();
+    void EditorUndo();
+    void EditorRedo();
     void SetStatus(const std::wstring& msg, bool isError);
     void SyncTextBuffersFromSettings();
     void CommitTextBuffers();
@@ -211,6 +217,9 @@ private:
     uint64_t editorFrameSerial_ = 0;
     std::vector<std::wstring> editorStripBmps_;   // filmstrip thumbnails (cache files)
     std::wstring editorStripSource_;
+    std::wstring editorWatermarkText_;
+    std::vector<ClipEditProject> editorUndo_;
+    std::vector<ClipEditProject> editorRedo_;
     std::wstring editorTextValue_;
     std::wstring editorStartText_;
     std::wstring editorEndText_;
