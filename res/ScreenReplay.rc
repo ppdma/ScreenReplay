@@ -4,8 +4,8 @@
 102 ICON "icon_rec.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,3,1,0
-PRODUCTVERSION 0,3,1,0
+FILEVERSION 0,3,2,0
+PRODUCTVERSION 0,3,2,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ScreenReplay"
             VALUE "FileDescription", "ScreenReplay - screen recorder and instant replay"
-            VALUE "FileVersion", "0.3.1"
+            VALUE "FileVersion", "0.3.2"
             VALUE "InternalName", "ScreenReplay"
             VALUE "OriginalFilename", "ScreenReplay.exe"
             VALUE "ProductName", "ScreenReplay"
-            VALUE "ProductVersion", "0.3.1"
+            VALUE "ProductVersion", "0.3.2"
         END
     END
     BLOCK "VarFileInfo"
