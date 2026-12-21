@@ -48,7 +48,25 @@ const char* kConvertShaderSrc = R"(
 struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 Texture2D srcTex : register(t0);
 SamplerState srcSampler : register(s0);
-float4 PSUnorm(PSIn i) : SV_TARGET { float4 c = srcTex.Sample(srcSampler, i.uv); c.a = 1.0; return c; }
+float3 PqToLinear(float3 pq) {
+    const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
+    const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 128.0, c3 = 2392.0 / 4096.0 * 128.0;
+    float3 e = pow(max(pq, 0.0), 1.0 / m2);
+    return pow(max(e - c1, 0.0) / max(c2 - c3 * e, 1e-5), 1.0 / m1);
+}
+// R10G10B10A2_UNORM desktop frames are HDR10 (PQ, BT.2020). Map to SDR BT.709 with a soft shoulder so the
+// recording looks natural on an SDR monitor/player instead of washed-out PQ code values.
+float4 PSUnorm(PSIn i) : SV_TARGET {
+    float4 c = srcTex.Sample(srcSampler, i.uv);
+    float3 lin = PqToLinear(c.rgb) * (10000.0 / 203.0);  // 203 nits -> SDR reference white
+    float3 r709 = float3(dot(lin, float3(1.6605, -0.5876, -0.0728)),
+                         dot(lin, float3(-0.1246, 1.1329, -0.0083)),
+                         dot(lin, float3(-0.0182, -0.1006, 1.1187)));
+    r709 = max(r709, 0.0);
+    float3 tm = saturate(r709 * (1.0 + r709 / 16.0) / (1.0 + r709));
+    tm = pow(tm, 1.0 / 2.2);
+    return float4(tm, 1.0);
+}
 float4 PSLinear(PSIn i) : SV_TARGET { float4 c = srcTex.Sample(srcSampler, i.uv); c.rgb = saturate(pow(max(c.rgb, 0.0), 1.0 / 2.2)); c.a = 1.0; return c; }
 )";
 

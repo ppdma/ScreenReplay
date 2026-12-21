@@ -55,6 +55,7 @@ struct PipelineStats {
     int avgQp = 0;              // last reported NVENC frame average QP
     int adaptiveLevel = 0;      // 0 = base preset, >0 = accelerated this many steps
     std::string activePreset;   // preset actually used by the running encoder chain
+    double encodeLatencyMs = 0.0;  // average cursor overlay + GPU conversion + NVENC time per frame (1 s window)
     std::wstring lastError;
     AudioEngine::Stats audio;
 };

@@ -644,6 +644,14 @@ LRESULT App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == kTimerPerf) {
                 state_ = core_.State();
                 perf_ = core_.SamplePerf();
+                auto pushHist = [](std::vector<float>& h, float v) {
+                    h.push_back(v);
+                    if (h.size() > 120) h.erase(h.begin());
+                };
+                pushHist(perfHistFps_, static_cast<float>(state_.encodeFps));
+                pushHist(perfHistLatency_, static_cast<float>(state_.encodeLatencyMs));
+                pushHist(perfHistGpu_, static_cast<float>(perf_.gpuEncodePercent));
+                pushHist(perfHistCpu_, static_cast<float>(perf_.cpuProcessPercent));
                 PollEditorExport();
                 UpdateTray();
                 RequestRedraw();

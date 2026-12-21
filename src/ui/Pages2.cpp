@@ -514,7 +514,7 @@ void App::DrawPerformancePage(float x, float y, float w) {
     const float inner = w - 40.0f;
 
     {
-        const float ph = 250.0f;
+        const float ph = 348.0f;
         ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
         ui_->Text(x + 20, y + 12, inner, 20, L"Текущие показатели", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
         const float tg = 12.0f;
@@ -537,6 +537,49 @@ void App::DrawPerformancePage(float x, float y, float w) {
              state_.activePreset.empty() ? std::wstring(Utf8ToWide(s_.video.encoderPreset)) : Utf8ToWide(state_.activePreset),
              (state_.adaptiveLevel > 0 ? FormatStrW(L"адаптивно ускорен (+%d) · QP %d", state_.adaptiveLevel, state_.avgQp)
                                        : FormatStrW(L"QP %d · очередь %d", state_.avgQp, s_.performance.maxQueuePackets)));
+        const float ty2 = ty0 + (th + tg) * 2;
+        Tile(x + 20 + (tw + tg) * 0, ty2, tw, th, L"GPU (NVML)",
+             perf_.gpuTempC > 0.0 ? FormatStrW(L"%.0f °C", perf_.gpuTempC) : std::wstring(L"нет данных"),
+             perf_.gpuClockMHz > 0.0 ? FormatStrW(L"%d МГц · загрузка %.0f%%", static_cast<int>(perf_.gpuClockMHz), perf_.gpuBusyPercent) : L"nvml.dll недоступен");
+        Tile(x + 20 + (tw + tg) * 1, ty2, tw, th, L"Задержка кодирования",
+             state_.pipelineRunning ? FormatStrW(L"%.2f мс", state_.encodeLatencyMs) : std::wstring(L"—"),
+             L"курсор + конвертация + NVENC");
+        Tile(x + 20 + (tw + tg) * 2, ty2, tw, th, L"Потоков GPU-кодирования", state_.pipelineRunning ? L"активно" : L"нет",
+             L"среднее за 1 с");
+        Tile(x + 20 + (tw + tg) * 3, ty2, tw, th, L"RAM процесса / система", FormatStrW(L"%.1f ГБ", perf_.ramUsedMB / 1024.0),
+             FormatStrW(L"процесс: %.0f МБ", perf_.processRamMB));
+        y += ph + 16.0f;
+    }
+
+    {
+        const float ph = 166.0f;
+        ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
+        ui_->Text(x + 20, y + 12, inner, 20, L"Графики за последние 2 минуты", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
+        const float gw = (w - 40.0f - 3.0f * 12.0f) / 4.0f;
+        const float gh = 98.0f;
+        auto graph = [&](int idx, const wchar_t* title, const std::vector<float>& hist, const std::wstring& cur, uint32_t color, float minMax) {
+            const float gx = x + 20.0f + (gw + 12.0f) * idx, gy = y + 42.0f;
+            ui_->FillRect(gx, gy, gw, gh, Rgb(18, 21, 28), 8.0f);
+            ui_->Text(gx + 10, gy + 6, gw - 20, 16, title, 11.0f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
+            ui_->Text(gx + 10, gy + 6, gw - 20, 16, cur, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            float maxV = minMax;
+            for (float v : hist) maxV = std::max(maxV, v);
+            const float baseY = gy + gh - 8.0f, topY = gy + 26.0f, hgt = baseY - topY;
+            ui_->FillRect(gx + 8, baseY, gw - 16, 1.0f, kBorder);
+            if (hist.size() < 2) return;
+            const float dx = (gw - 16.0f) / 119.0f;
+            for (size_t i = 1; i < hist.size(); ++i) {
+                const float x0 = gx + 8.0f + dx * static_cast<float>(i - 1 + (120 - hist.size()));
+                const float x1 = x0 + dx;
+                const float y0 = baseY - hgt * std::clamp(hist[i - 1] / maxV, 0.0f, 1.0f);
+                const float y1 = baseY - hgt * std::clamp(hist[i] / maxV, 0.0f, 1.0f);
+                ui_->Line(x0, y0, x1, y1, color, 1.6f);
+            }
+        };
+        graph(0, L"FPS кодирования", perfHistFps_, FormatStrW(L"%.1f", state_.encodeFps), kSuccess, 60.0f);
+        graph(1, L"Задержка кодирования, мс", perfHistLatency_, FormatStrW(L"%.2f", state_.encodeLatencyMs), kAccentHover, 5.0f);
+        graph(2, L"GPU VideoEncode (процесс), %", perfHistGpu_, FormatStrW(L"%.1f%%", perf_.gpuEncodePercent), kWarning, 10.0f);
+        graph(3, L"CPU процесса, %", perfHistCpu_, FormatStrW(L"%.1f%%", perf_.cpuProcessPercent), kAccent, 10.0f);
         y += ph + 16.0f;
     }
 

@@ -78,6 +78,8 @@ struct VideoPipeline::Impl {
         int64_t winStartUs = 0;
         int64_t winFrames = 0;
         int64_t winBytes = 0;
+        int64_t winLatencyUs = 0;
+        int64_t winLatencyFrames = 0;
         DWORD backoffMs = 200;
 
         // Adaptive preset state: local to the capture thread.
@@ -316,6 +318,7 @@ struct VideoPipeline::Impl {
 
             // 5) Encode tick: cursor overlay -> GPU conversion -> NVENC.
             err.clear();
+            const int64_t encStartUs = NowUs();
             if (!capture.RenderWithCursor(workTex.Get(), &err)) {
                 SetError(L"Отрисовка курсора: " + Utf8ToWide(err));
                 closeAll();
@@ -338,6 +341,8 @@ struct VideoPipeline::Impl {
                 if (WaitInterruptible(300)) break;
                 continue;
             }
+            winLatencyUs += NowUs() - encStartUs;
+            ++winLatencyFrames;
             if (pkt->IsKeyframe()) {
                 auto extra = ExtractParameterSets(cfg.codec, pkt->data.data(), pkt->data.size());
                 if (!extra.empty()) {
@@ -359,6 +364,7 @@ struct VideoPipeline::Impl {
                 std::lock_guard<std::mutex> lk(mu);
                 stats.encodeFps = static_cast<double>(winFrames) / sec;
                 stats.bitrateKbps = static_cast<double>(winBytes) * 8.0 / 1000.0 / sec;
+                stats.encodeLatencyMs = winLatencyFrames > 0 ? static_cast<double>(winLatencyUs) / static_cast<double>(winLatencyFrames) / 1000.0 : 0.0;
                 stats.encodedFrames = totalEncoded;
                 stats.audioRunning = audioStarted;
                 stats.audio = audio.GetStats();
@@ -366,6 +372,8 @@ struct VideoPipeline::Impl {
                 winStartUs = now;
                 winFrames = 0;
                 winBytes = 0;
+                winLatencyUs = 0;
+                winLatencyFrames = 0;
             }
 
             // Adaptive load shedding: measured over 5-second windows. When >= 3% of frames are skipped

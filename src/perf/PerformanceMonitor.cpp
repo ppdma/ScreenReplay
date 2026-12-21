@@ -64,6 +64,50 @@ void PerformanceMonitor::Shutdown() {
 
 namespace {
 
+// Minimal dynamic NVML binding (temperature, graphics clock, whole-GPU utilization). No link-time dependency.
+struct NvmlApi {
+    HMODULE dll = nullptr;
+    bool tried = false;
+    bool ok = false;
+    void* device = nullptr;
+    int (*getTemp)(void*, int, unsigned*) = nullptr;
+    int (*getClock)(void*, int, unsigned*) = nullptr;
+    int (*getUtil)(void*, void*) = nullptr;
+};
+
+NvmlApi& Nvml() {
+    static NvmlApi api;
+    if (api.tried) return api;
+    api.tried = true;
+    api.dll = LoadLibraryW(L"nvml.dll");
+    if (!api.dll) return api;
+    auto init = reinterpret_cast<int (*)()>(GetProcAddress(api.dll, "nvmlInit_v2"));
+    auto getHandle = reinterpret_cast<int (*)(unsigned, void**)>(GetProcAddress(api.dll, "nvmlDeviceGetHandleByIndex_v2"));
+    api.getTemp = reinterpret_cast<int (*)(void*, int, unsigned*)>(GetProcAddress(api.dll, "nvmlDeviceGetTemperature"));
+    api.getClock = reinterpret_cast<int (*)(void*, int, unsigned*)>(GetProcAddress(api.dll, "nvmlDeviceGetClockInfo"));
+    api.getUtil = reinterpret_cast<int (*)(void*, void*)>(GetProcAddress(api.dll, "nvmlDeviceGetUtilizationRates"));
+    if (!init || !getHandle || !api.getTemp || !api.getClock || !api.getUtil) return api;
+    if (init() != 0) return api;
+    if (getHandle(0, &api.device) != 0 || !api.device) return api;
+    api.ok = true;
+    return api;
+}
+
+bool SampleNvml(PerfSample& s) {
+    NvmlApi& api = Nvml();
+    if (!api.ok || !api.device) return false;
+    unsigned temp = 0, clock = 0;
+    struct {
+        unsigned gpu;
+        unsigned memory;
+    } util{0, 0};
+    if (api.getTemp(api.device, 0, &temp) == 0) s.gpuTempC = static_cast<double>(temp);
+    if (api.getClock(api.device, 0, &clock) == 0) s.gpuClockMHz = static_cast<double>(clock);
+    if (api.getUtil(api.device, &util) == 0) s.gpuBusyPercent = static_cast<double>(util.gpu);
+    return true;
+}
+
+
 const wchar_t* kGpuEngineCounter = L"\\GPU Engine(*)\\Utilization Percentage";
 
 void RefreshGpuCounters(PerformanceMonitor::Impl& d) {
@@ -114,6 +158,7 @@ PerfSample PerformanceMonitor::Sample() {
     Impl& d = *impl_;
     PerfSample s;
     s.timestampMs = UptimeMs();
+    SampleNvml(s);
 
     // System CPU.
     FILETIME idleFt{}, kernelFt{}, userFt{};

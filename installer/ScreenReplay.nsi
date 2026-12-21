@@ -6,7 +6,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-    !define APP_VERSION "0.5.0"
+    !define APP_VERSION "0.6.0"
 !endif
 !ifndef OUT_DIR
     !define OUT_DIR "..\dist"

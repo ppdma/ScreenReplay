@@ -21,6 +21,10 @@ struct PerfSample {
     double diskFreePercent = 0.0;
     double gpuEncodePercent = 0.0;  // GPU "VideoEncode" engine utilization of this process (PDH)
     double gpuTotalPercent = 0.0;   // sum of all GPU engines of this process
+    // Extended NVIDIA metrics via NVML (0 = unavailable; nvml.dll is loaded lazily, telemetry stays local).
+    double gpuTempC = 0.0;
+    double gpuClockMHz = 0.0;
+    double gpuBusyPercent = 0.0;
 };
 
 class PerformanceMonitor {

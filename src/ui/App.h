@@ -220,6 +220,7 @@ private:
     std::wstring editorWatermarkText_;
     std::vector<ClipEditProject> editorUndo_;
     std::vector<ClipEditProject> editorRedo_;
+    std::vector<float> perfHistFps_, perfHistLatency_, perfHistGpu_, perfHistCpu_;
     std::wstring editorTextValue_;
     std::wstring editorStartText_;
     std::wstring editorEndText_;

@@ -772,6 +772,7 @@ RecordingState RecordingManager::GetState() const {
     s.avgQp = ps.avgQp;
     s.adaptiveLevel = ps.adaptiveLevel;
     s.activePreset = ps.activePreset;
+    s.encodeLatencyMs = ps.encodeLatencyMs;
     s.audio = ps.audio;
     s.lastError = ps.lastError;
     const VideoStreamInfo vs = d.pipeline.StreamInfo();
