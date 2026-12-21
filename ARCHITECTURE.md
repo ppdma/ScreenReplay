@@ -1,6 +1,6 @@
 # ScreenReplay — Архитектура
 
-Версия 0.3.0. Ядро записи не зависит от интерфейса: `AppCore` собирает движки и предоставляет потокобезопасный фасад, UI (Win32 + Direct2D) и CLI (`sr_cli`) используют один и тот же `ScreenReplayCore`.
+Версия 0.3.1. Ядро записи не зависит от интерфейса: `AppCore` собирает движки и предоставляет потокобезопасный фасад, UI (Win32 + Direct2D) и CLI (`sr_cli`) используют один и тот же `ScreenReplayCore`.
 
 ## 1. Общая схема
 
@@ -38,7 +38,7 @@
 |---|---|---|
 | common | `src/common/*` | время (QPC), строки UTF‑8/UTF‑16, пути, JSON, асинхронный логгер, `Settings`/`SettingsManager` (JSON, валидация, атомарная запись, профили) |
 | HardwareDetector | `src/hardware/*` | перечисление мониторов/адаптеров DXGI, CPU/RAM, кэшированная проверка NVENC (кодеки, версия API) |
-| CaptureEngine | `src/capture/*` | Режим монитора: D3D11-устройство на адаптере монитора, `IDXGIOutputDuplication`, захват кадра в GPU-текстуру, состояние курсора, GPU-отрисовка курсора (HLSL VS/PS 5.0, blend state). Режим окна: Windows Graphics Capture (C++/WinRT, `IGraphicsCaptureItemInterop::CreateForWindow`, `Direct3D11CaptureFramePool::CreateFreeThreaded`, событие `FrameArrived` → последний `Direct3D11CaptureFrame` под мьютексом, копирование в `cleanTex` на потоке захвата; курсор/рамка — ОС). Восстановление: ACCESS_LOST / DEVICE_REMOVED / смена режима / закрытие или пересоздание окна |
+| CaptureEngine | `src/capture/*` | Режим монитора: D3D11-устройство на адаптере монитора, `IDXGIOutputDuplication`, захват кадра в GPU-текстуру, состояние курсора, GPU-отрисовка курсора (HLSL VS/PS 5.0, blend state). Режим окна: Windows Graphics Capture (C++/WinRT, `IGraphicsCaptureItemInterop::CreateForWindow`, `Direct3D11CaptureFramePool::CreateFreeThreaded`, событие `FrameArrived` → последний `Direct3D11CaptureFrame` под мьютексом, копирование в `cleanTex` на потоке захвата; курсор/рамка — ОС). Восстановление: ACCESS_LOST / DEVICE_REMOVED / смена режима / закрытие или пересоздание окна. Нормализация формата (0.3.1): `FrameFormat()` всегда BGRA8; кадры `R10G10B10A2_UNORM`/`R16G16B16A16_FLOAT` в `RenderWithCursor` конвертируются в BGRA8 полноэкранным шейдером (`PSUnorm`/`PSLinear`) перед курсором и `GpuConverter`; для BGRA8 — прямой `CopyResource`. В журнал пишутся формат стола и режим конвертации |
 | GpuConverter | `src/encoder/GpuConverter.*` | `ID3D11VideoProcessor`: BGRA (или 10‑бит RGB) → NV12 (BT.709 limited) + масштабирование, пул из 4 NV12-текстур, кэш input view |
 | NvEncoder | `src/encoder/NvEncoder.*` | динамическая загрузка `nvEncodeAPI64.dll` (API 12.0), выбор кодека по фактическим GUID, пресет через `nvEncGetEncodePresetConfigEx`, RC (CBR/VBR/CQP), GOP, повтор SPS/PPS, регистрация D3D11-текстур (`nvEncRegisterResource`) один раз, кодирование без ожидания (`nvEncLockBitstream` блокирует поток) |
 | VideoPipeline | `src/recording/VideoPipeline.*` | один поток: инициализация цепочки, ожидание первого кадра, CFR-пейсинг (дедлайн-цикл, `AcquireNextFrame` с таймаутом до дедлайна), дубликаты кадров, пропуск при отставании, восстановление цепочки, статистика (FPS, битрейт, пропуски, средний QP, активный пресет), извлечение extradata из ключевых кадров; адаптивный режим: окно 5 с, при ≥ 3 % пропусков (≥ 3 кадров) — `AdaptivePresetName(base, +1)` и пересборка цепочки, после 30 с без пропусков — шаг назад (не более 3 шагов) |
@@ -59,7 +59,7 @@
 | StorageManager | `src/storage/StorageManager.*` | папки сохранения (игры), имена, список видео, лимит диска и удаление старых, санитизация имён, определение активного процесса |
 | Screenshot | `src/storage/Screenshot.*` | BitBlt основного монитора → PNG через WIC |
 | GalleryManager | `src/gallery/*` | список записей с JSON-кэшем метаданных, сортировки, миниатюры по запросу, обрезка, переименование, удаление, открытие в проводнике/плеере |
-| AppCore | `src/app/AppCore.*` | инициализация (лог, настройки, железо, восстановление), регистрация/валидация хоткеев с откатом, действия, нотификации, связь триггеров с сохранением повторов, автомат автозапуска по правилам процессов (owned/suppressed) |
+| AppCore | `src/app/AppCore.*` | инициализация (лог, настройки, железо, восстановление), хоткеи: `ValidateHotkeySyntax` (синтаксис/дубликаты — жёсткие ошибки, регистрации не трогаются) и `ApplyHotkeys` (снятие своих, независимая регистрация каждой комбинации; занятые другими приложениями попадают в предупреждения и `HotkeyWarnings()`), действия, нотификации, связь триггеров с сохранением повторов, автомат автозапуска по правилам процессов (owned/suppressed) |
 | UI | `src/ui/*` | окно, Direct2D-рендер, immediate-mode виджеты (`Ui`; добавлены `Line/StrokeEllipse/FillEllipse/FillTriangle` для превью аннотаций), 13 страниц (включая «Автозапуск приложений», «Редактор клипа» и режим захвата окна), трей, автозапуск, единый экземпляр, DPI-awareness, скрытие окна в трей с остановкой таймера; страница редактора `PagesEditor.cpp` держит состояние проекта/выделения/перетаскивания и фоновую задачу `ClipExportJob` |
 | CLI | `src/tools/SrCli.cpp` | `info`, `record`, `replay`, `probe`, `screenshot`, `recover`, `idle`, `windows`, `edit` (экспорт клипа с обрезкой и demo-аннотациями), `update-check` для тестов и диагностики |
 
@@ -145,6 +145,6 @@
 ## 10. Тестируемость
 
 - Ядро не зависит от Win32-окна (кроме `HotkeyManager`/`AppCore`, которые тестируются на скрытом message-only окне).
-- Юнит-тесты (`tests/test_*.cpp`, 56 тестов) покрывают JSON/настройки (включая `autoUpdate`), ReplayBuffer (RAM, SSD, выравнивание по keyframe, вытеснение, снимки при вытеснении/очистке, сегменты), хоткеи, AAC/муксер/ремюксер/обрезку/миниатюры/пул пакетов, триггеры, галерею, квоты, восстановление, AppCore/автозапуск, адаптивный пресет, разбор версий/релиза GitHub и редактор клипа (JSON проекта, активность аннотаций, GDI+-рендер и hit-testing, экспорт с обрезкой и аннотациями через NVENC).
+- Юнит-тесты (`tests/test_*.cpp`, 57 тестов) покрывают JSON/настройки (включая `autoUpdate`), ReplayBuffer (RAM, SSD, выравнивание по keyframe, вытеснение, снимки при вытеснении/очистке, сегменты), хоткеи, AAC/муксер/ремюксер/обрезку/миниатюры/пул пакетов, триггеры, галерею, квоты, восстановление, AppCore/автозапуск, конфликты хоткеев с другими приложениями, адаптивный пресет, разбор версий/релиза GitHub и редактор клипа (JSON проекта, активность аннотаций, GDI+-рендер и hit-testing, экспорт с обрезкой и аннотациями через NVENC).
 - Интеграционные сценарии (`scripts/integration-test.ps1`, 16 проверок) работают через `sr_cli` на реальном NVENC, включая `edit` (точная обрезка + аннотации).
 - Производительный сценарий (`scripts/perf-bench.ps1`) воспроизводит замеры из docs/PERFORMANCE.md.

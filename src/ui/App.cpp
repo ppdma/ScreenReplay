@@ -263,11 +263,13 @@ void App::DrawStatusBar() {
     ui_->FillRect(kSidebarWidth, y, clientW_ - kSidebarWidth, kStatusBarHeight, kSidebar);
     ui_->FillRect(kSidebarWidth, y, clientW_ - kSidebarWidth, 1, kBorder);
     const std::wstring msg = statusMessage_.empty() ? L"Готово" : statusMessage_;
-    ui_->Text(kSidebarWidth + kPad, y, clientW_ - kSidebarWidth - 2 * kPad - 260, kStatusBarHeight, msg, 12.0f, DWRITE_FONT_WEIGHT_NORMAL,
+    const float rightW = 410.0f;
+    const float msgW = std::max(120.0f, clientW_ - kSidebarWidth - 2 * kPad - rightW - 16.0f);
+    ui_->Text(kSidebarWidth + kPad, y, msgW, kStatusBarHeight, msg, 12.0f, DWRITE_FONT_WEIGHT_NORMAL,
               statusIsError_ ? kDanger : (statusMessage_.empty() ? kTextMuted : kTextSecondary), DWRITE_TEXT_ALIGNMENT_LEADING, false, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     const std::wstring right = L"CPU процесса " + FormatStrW(L"%.1f%%", perf_.cpuProcessPercent) + L" · RAM " +
                                FormatStrW(L"%.0f МБ", perf_.processRamMB) + L" · GPU enc " + FormatStrW(L"%.1f%%", perf_.gpuEncodePercent);
-    ui_->Text(clientW_ - kPad - 420, y, 420, kStatusBarHeight, right, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING, false,
+    ui_->Text(clientW_ - kPad - rightW, y, rightW, kStatusBarHeight, right, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING, false,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
@@ -360,6 +362,11 @@ void App::ApplyCurrentSettings() {
         SetStatus(L"Настройки не применены: " + err, true);
         SyncEditableFromCore();
         return;
+    }
+    if (!err.empty()) {
+        SetStatus(L"Настройки сохранены, но: " + err, true);
+    } else {
+        SetStatus(L"Настройки применены", false);
     }
     if (s_.general.autoStart != autoStartApplied_) {
         if (TrayManager::SetAutoStart(s_.general.autoStart, exePath_)) autoStartApplied_ = s_.general.autoStart;

@@ -701,3 +701,62 @@ TEST_CASE(update_checker_parse_github_release) {
     CHECK(!err.empty());
     CHECK(!UpdateChecker::ParseLatestRelease("{\"assets\":[]}", "0.2.1", false, bad, &err));
 }
+
+TEST_CASE(appcore_hotkey_conflicts_warn_but_do_not_block_settings) {
+    // Reproduces a PC where NVIDIA overlay owns Alt+F9 and a newly chosen combo is also occupied:
+    // the other defaults must still register, settings must save, and reassigning one key must work.
+    const std::wstring dir = TestDir(L"appcore_hotkeys");
+    CleanDir(dir);
+    const std::wstring file = JoinPath(dir, L"settings.json");
+    DeleteFileW(file.c_str());
+    const UINT mods = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+    if (!RegisterHotKey(nullptr, 0x7ABD, mods, VK_F18)) {
+        std::printf("  (could not reserve Ctrl+Alt+Shift+F18, skipping hotkey conflict test)\n");
+        CleanDir(dir);
+        return;
+    }
+    const bool altF9Held = RegisterHotKey(nullptr, 0x7ABE, MOD_ALT | MOD_NOREPEAT, VK_F9) != FALSE;
+
+    AppCore core;
+    core.Initialize(file);
+    std::string herr;
+    if (altF9Held) CHECK(core.Hotkeys().Validate("Alt+F8", kHotkeyToggleReplay, &herr));  // still registered despite Alt+F9 being taken
+
+    Settings s = core.SnapshotSettings();
+    s.hotkeys.record = "Ctrl+Alt+Shift+F18";     // occupied externally
+    s.hotkeys.saveReplay = "Ctrl+Alt+Shift+F16"; // free
+    s.video.bitrateMbps = 23;
+    std::wstring err;
+    CHECK(core.ApplySettings(s, &err));
+    CHECK(err.find(L"занята") != std::wstring::npos);
+    CHECK_EQ(core.SnapshotSettings().video.bitrateMbps, 23);  // unrelated settings were applied
+    CHECK_EQ(core.SnapshotSettings().hotkeys.record, std::string("Ctrl+Alt+Shift+F18"));
+    CHECK_EQ(core.SnapshotSettings().hotkeys.saveReplay, std::string("Ctrl+Alt+Shift+F16"));
+    CHECK(core.Hotkeys().Validate("Ctrl+Alt+Shift+F16", kHotkeySaveReplay, &herr));  // free combo is registered
+    {
+        SettingsManager reload(file);
+        CHECK(reload.Load());
+        CHECK_EQ(reload.Snapshot().hotkeys.saveReplay, std::string("Ctrl+Alt+Shift+F16"));
+        CHECK_EQ(reload.Snapshot().video.bitrateMbps, 23);
+    }
+
+    // Reassigning the conflicting key to a free combo saves cleanly and registers it.
+    s.hotkeys.record = "Ctrl+Alt+Shift+F17";
+    err.clear();
+    CHECK(core.ApplySettings(s, &err));
+    CHECK(err.empty());
+    CHECK(core.Hotkeys().Validate("Ctrl+Alt+Shift+F17", kHotkeyRecord, &herr));
+
+    // Syntax errors / duplicates among own actions are still hard errors and do not change saved settings.
+    Settings bad = s;
+    bad.hotkeys.toggleReplay = bad.hotkeys.record;
+    err.clear();
+    CHECK(!core.ApplySettings(bad, &err));
+    CHECK(err.find(L"два действия") != std::wstring::npos);
+    CHECK_EQ(core.SnapshotSettings().hotkeys.record, std::string("Ctrl+Alt+Shift+F17"));
+
+    core.Shutdown();
+    UnregisterHotKey(nullptr, 0x7ABD);
+    if (altF9Held) UnregisterHotKey(nullptr, 0x7ABE);
+    CleanDir(dir);
+}

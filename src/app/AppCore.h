@@ -65,6 +65,8 @@ public:
     const std::vector<AudioDeviceInfo>& AudioDevices();
     // Normalized process names that currently match an enabled auto-start rule.
     std::vector<std::string> ActiveAutoProcesses() const;
+    // Human-readable list of hotkeys that could not be registered (occupied by other applications).
+    std::wstring HotkeyWarnings() const;
 
 private:
     // Actual replay toggle; autoReason non-empty when triggered by an auto-start rule.

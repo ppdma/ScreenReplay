@@ -70,14 +70,15 @@ struct AppCore::Impl {
         std::string message;
     };
 
-    // Validates hotkeys (syntax, duplicates, conflicts with other applications) and registers them.
-    // On failure nothing remains registered and the error list is returned.
-    std::vector<ValidationError> ValidateAndRegister(const Settings& s, bool applyPtt) {
+    mutable std::mutex hotkeyWarnMu;
+    std::vector<ValidationError> lastHotkeyWarnings;
+
+    // Pure validation of our own hotkey plan: syntax errors and duplicates among ScreenReplay actions.
+    // These are hard errors: the settings are rejected and existing registrations stay untouched.
+    std::vector<ValidationError> ValidateHotkeySyntax(const Settings& s) const {
         std::vector<ValidationError> errors;
-        const auto plan = BuildPlan(s);
-        // 1) Syntax + duplicates within our own set.
         std::set<std::pair<UINT, UINT>> seen;
-        for (const auto& p : plan) {
+        for (const auto& p : BuildPlan(s)) {
             if (Trim(p.combo).empty()) continue;
             Hotkey hk;
             std::string e;
@@ -89,39 +90,32 @@ struct AppCore::Impl {
                 errors.push_back({p.label, p.combo, "Комбинация назначена на два действия"});
             }
         }
-        // 2) Free our own global registrations so probes for swapped combinations are not false positives.
-        const bool pttWasActive = hotkeys && hotkeys->IsPttHooked();
-        if (hotkeys) hotkeys->UnregisterAll();
-        if (!errors.empty()) {
-            if (hotkeys && pttWasActive) {
-                // restore PTT hook for the unchanged settings is caller's job on rollback
-            }
-            return errors;
-        }
-        // 3) Probe global availability (other applications) before registering anything.
-        for (const auto& p : plan) {
+        return errors;
+    }
+
+    // Frees our own registrations and registers every plan item independently. A combo occupied by another
+    // application (for example NVIDIA overlay's Alt+F9/Alt+F10) is skipped with a warning while all other
+    // hotkeys remain registered, so unrelated settings and reassigned combos are still saved.
+    std::vector<ValidationError> ApplyHotkeys(const Settings& s, bool applyPtt) {
+        std::vector<ValidationError> warnings;
+        if (!hotkeys) return warnings;
+        hotkeys->UnregisterAll();
+        for (const auto& p : BuildPlan(s)) {
             if (Trim(p.combo).empty()) continue;
-            std::string e;
-            if (!hotkeys->Validate(p.combo, 0, &e)) {
-                errors.push_back({p.label, p.combo, e});
-            }
-        }
-        if (!errors.empty()) return errors;
-        // 4) Register everything.
-        for (const auto& p : plan) {
-            if (Trim(p.combo).empty()) continue;
-            std::string e;
             if (p.isPtt) {
                 if (applyPtt) hotkeys->RegisterPtt(p.combo, true);
-            } else if (!hotkeys->Register(p.id, p.combo, &e)) {
-                errors.push_back({p.label, p.combo, e});
+                continue;
+            }
+            std::string e;
+            if (!hotkeys->Register(p.id, p.combo, &e)) {
+                warnings.push_back({p.label, p.combo, e});
             }
         }
-        if (!errors.empty()) {
-            hotkeys->UnregisterAll();
-            return errors;
+        {
+            std::lock_guard<std::mutex> lk(hotkeyWarnMu);
+            lastHotkeyWarnings = warnings;
         }
-        return errors;
+        return warnings;
     }
 
     std::string JoinErrors(const std::vector<ValidationError>& errs) const {
@@ -134,8 +128,25 @@ struct AppCore::Impl {
     }
 
     void RegisterHotkeysBestEffort(const Settings& s) {
-        const auto errs = ValidateAndRegister(s, true);
-        if (!errs.empty()) SR_WARN("hotkeys: %s", JoinErrors(errs).c_str());
+        const auto fatal = ValidateHotkeySyntax(s);
+        if (!fatal.empty()) {
+            SR_WARN("hotkeys: invalid configuration: %s", JoinErrors(fatal).c_str());
+            if (hotkeys) hotkeys->UnregisterAll();
+            {
+                std::lock_guard<std::mutex> lk(hotkeyWarnMu);
+                lastHotkeyWarnings.clear();
+            }
+            return;
+        }
+        const auto warnings = ApplyHotkeys(s, true);
+        if (!warnings.empty()) {
+            const std::string joined = JoinErrors(warnings);
+            SR_WARN("hotkeys: not registered (occupied by another application or unavailable): %s", joined.c_str());
+            Notify(L"Горячие клавиши",
+                   L"Часть комбинаций занята другими программами и не работает: " + Utf8ToWide(joined) +
+                       L". Переназначьте их на странице «Горячие клавиши» — остальные настройки при этом сохраняются.",
+                   false);
+        }
     }
 
     void Notify(const std::wstring& title, const std::wstring& message, bool isError) {
@@ -322,14 +333,15 @@ bool AppCore::ApplySettings(Settings newSettings, std::wstring* err) {
     newSettings.video.width &= ~1;
     newSettings.video.height &= ~1;
     const Settings old = d.settings->Snapshot();
-    const auto errs = d.ValidateAndRegister(newSettings, true);
-    if (!errs.empty()) {
-        // Roll back global hotkey registrations to the old configuration.
-        d.hotkeys->UnregisterAll();
-        d.RegisterHotkeysBestEffort(old);
-        if (err) *err = Utf8ToWide(d.JoinErrors(errs));
+    // 1) Hard errors (syntax / duplicates among our actions) reject the whole settings change without
+    //    touching current registrations. 2) External conflicts are only warnings: settings are saved and
+    //    every free hotkey is registered, so one reassigned combo saves even if another is occupied.
+    const auto fatal = d.ValidateHotkeySyntax(newSettings);
+    if (!fatal.empty()) {
+        if (err) *err = Utf8ToWide(d.JoinErrors(fatal));
         return false;
     }
+    const auto warnings = d.ApplyHotkeys(newSettings, true);
     d.settings->Set(newSettings);
     if (!d.settings->Save()) SR_WARN("settings: save failed");
     // Push to the engines.
@@ -345,7 +357,7 @@ bool AppCore::ApplySettings(Settings newSettings, std::wstring* err) {
     }
     if (d.displays.empty()) d.displays = HardwareDetector::EnumerateDisplays();
     if (d.audioDevices.empty()) d.audioDevices = EnumerateAudioDevices();
-    if (err) err->clear();
+    if (err) *err = warnings.empty() ? std::wstring() : Utf8ToWide(d.JoinErrors(warnings));
     if (OnStateChanged) OnStateChanged();
     return true;
 }
@@ -506,6 +518,12 @@ const std::vector<AudioDeviceInfo>& AppCore::AudioDevices() { return impl_->audi
 std::vector<std::string> AppCore::ActiveAutoProcesses() const {
     if (!impl_->processWatcher) return {};
     return impl_->processWatcher->ActiveProcesses();
+}
+
+std::wstring AppCore::HotkeyWarnings() const {
+    Impl& d = *impl_;
+    std::lock_guard<std::mutex> lk(d.hotkeyWarnMu);
+    return Utf8ToWide(d.JoinErrors(d.lastHotkeyWarnings));
 }
 
 }  // namespace sr

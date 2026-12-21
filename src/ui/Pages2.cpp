@@ -422,6 +422,7 @@ void App::DrawHotkeysPage(float x, float y, float w) {
     PageHeader(x, y, w, L"Горячие клавиши", L"Глобальные комбинации работают в играх и на рабочем столе. Все комбинации можно изменить.");
     const float inner = w - 40.0f;
     auto bindings = HotkeyBindings(s_);
+    const std::wstring hkWarn = core_.HotkeyWarnings();
 
     {
         const float rowH = 50.0f;
@@ -460,14 +461,19 @@ void App::DrawHotkeysPage(float x, float y, float w) {
     }
 
     {
-        const float ph = 150.0f;
+        const float ph = hkWarn.empty() ? 142.0f : 198.0f;
         ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
         ui_->Text(x + 20, y + 12, inner, 20, L"Проверка конфликтов", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
         ui_->Text(x + 20, y + 40, inner, 74,
-                  L"При применении проверяются: корректность синтаксиса, отсутствие повторов среди действий ScreenReplay, включая пользовательские триггеры, и занятость комбинации другими программами (пробная регистрация Win32 RegisterHotKey). "
-                  L"Если комбинация отклонена, настройки не применяются, а в строке состояния показывается причина. Для обычных клавиш (A–Z, цифры) обязателен модификатор; клавиши F1–F24 можно назначать отдельно. "
-                  L"Push-to-Talk использует низкоуровневую клавишу только для чтения состояния назначенной клавиши и не перехватывает ввод.",
-                  12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                  L"Ошибки синтаксиса и повторы среди действий ScreenReplay (включая пользовательские триггеры) отклоняют изменение целиком. "
+                  L"Если комбинацию уже занимает другая программа (например, NVIDIA App / GeForce Experience: Alt+F9, Alt+F10), настройки всё равно сохраняются, а свободные комбинации продолжают работать; занятая комбинация не регистрируется — переназначьте её. "
+                  L"Для обычных клавиш (A–Z, цифры) обязателен модификатор; клавиши F1–F24 можно назначать отдельно.",
+                  11.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        if (!hkWarn.empty()) {
+            ui_->Text(x + 20, y + 122, inner, 66,
+                      L"Сейчас не работают (заняты другими программами): " + hkWarn + L". Переназначьте эти комбинации — остальные уже работают.",
+                      12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kWarning, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        }
         y += ph + 16.0f;
     }
     Track(y);

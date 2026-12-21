@@ -41,6 +41,26 @@ SamplerState cursorSampler : register(s0);
 float4 PSMain(PSIn i) : SV_TARGET { return cursorTex.Sample(cursorSampler, i.uv); }
 )";
 
+// HDR/10-bit desktop formats are normalized to BGRA8 before VideoProcessor/NVENC. Some NVIDIA drivers reject
+// R10G10B10A2 or R16G16B16A16_FLOAT textures in CreateVideoProcessorInputView (E_INVALIDARG), while BGRA8 is
+// universally supported by the video processor and by the cursor overlay pass.
+const char* kConvertShaderSrc = R"(
+struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+Texture2D srcTex : register(t0);
+SamplerState srcSampler : register(s0);
+float4 PSUnorm(PSIn i) : SV_TARGET { float4 c = srcTex.Sample(srcSampler, i.uv); c.a = 1.0; return c; }
+float4 PSLinear(PSIn i) : SV_TARGET { float4 c = srcTex.Sample(srcSampler, i.uv); c.rgb = saturate(pow(max(c.rgb, 0.0), 1.0 / 2.2)); c.a = 1.0; return c; }
+)";
+
+const char* DxgiFormatName(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+        case DXGI_FORMAT_R10G10B10A2_UNORM: return "R10G10B10A2_UNORM";
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
+        default: return "other";
+    }
+}
+
 struct CursorVertex {
     float x, y, u, v;
 };
@@ -56,7 +76,9 @@ struct CaptureEngine::Impl {
     bool captureCursor = true;
     DisplayInfo display;
     int width = 0, height = 0;
-    DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM;          // format exposed to VideoPipeline (always BGRA8)
+    DXGI_FORMAT cleanFormat = DXGI_FORMAT_B8G8R8A8_UNORM;    // native format of cleanTex (desktop/WGC format)
+    DXGI_FORMAT desktopFormat = DXGI_FORMAT_B8G8R8A8_UNORM;  // last DuplicateOutput mode format (for diagnostics)
 
     ComPtr<IDXGIFactory1> factory;
     ComPtr<IDXGIAdapter1> adapter;
@@ -65,6 +87,7 @@ struct CaptureEngine::Impl {
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<IDXGIOutputDuplication> dupl;
     ComPtr<ID3D11Texture2D> cleanTex;
+    ComPtr<ID3D11ShaderResourceView> cleanSrv;
     D3D11_TEXTURE2D_DESC cleanDesc{};
 
     // Window capture (Windows Graphics Capture) state.
@@ -117,6 +140,8 @@ struct CaptureEngine::Impl {
     bool cursorPipelineOk = false;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11PixelShader> convertPsUnorm;
+    ComPtr<ID3D11PixelShader> convertPsLinear;
     ComPtr<ID3D11InputLayout> layout;
     ComPtr<ID3D11BlendState> blend;
     ComPtr<ID3D11SamplerState> sampler;
@@ -141,6 +166,8 @@ struct CaptureEngine::Impl {
         blend.Reset();
         layout.Reset();
         ps.Reset();
+        convertPsUnorm.Reset();
+        convertPsLinear.Reset();
         vs.Reset();
         cursorPipelineTried = false;
         cursorPipelineOk = false;
@@ -148,6 +175,9 @@ struct CaptureEngine::Impl {
         cursorPixels.clear();
         dupl.Reset();
         cleanTex.Reset();
+        cleanSrv.Reset();
+        cleanFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desktopFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
         context.Reset();
         device.Reset();
     }
@@ -212,7 +242,10 @@ struct CaptureEngine::Impl {
         dupl->GetDesc(&dd);
         width = static_cast<int>(dd.ModeDesc.Width);
         height = static_cast<int>(dd.ModeDesc.Height);
-        format = IsSupportedFrameFormat(dd.ModeDesc.Format) ? dd.ModeDesc.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
+        const DXGI_FORMAT nativeFormat = IsSupportedFrameFormat(dd.ModeDesc.Format) ? dd.ModeDesc.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
+        desktopFormat = nativeFormat;
+        cleanFormat = nativeFormat;
+        format = DXGI_FORMAT_B8G8R8A8_UNORM;  // pipeline always receives normalized BGRA8
         return true;
     }
 
@@ -258,6 +291,19 @@ struct CaptureEngine::Impl {
         if (FAILED(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs)) ||
             FAILED(device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps))) {
             if (err) *err = "Cursor shader creation failed";
+            return false;
+        }
+        ComPtr<ID3DBlob> convBlob, convErrors;
+        hr = D3DCompile(kConvertShaderSrc, std::strlen(kConvertShaderSrc), "convert", nullptr, nullptr, "PSUnorm", "ps_5_0", 0, 0, &convBlob, &convErrors);
+        if (FAILED(hr) || FAILED(device->CreatePixelShader(convBlob->GetBufferPointer(), convBlob->GetBufferSize(), nullptr, &convertPsUnorm))) {
+            if (err) *err = "Frame conversion shader (UNORM) creation failed";
+            return false;
+        }
+        convBlob.Reset();
+        convErrors.Reset();
+        hr = D3DCompile(kConvertShaderSrc, std::strlen(kConvertShaderSrc), "convert", nullptr, nullptr, "PSLinear", "ps_5_0", 0, 0, &convBlob, &convErrors);
+        if (FAILED(hr) || FAILED(device->CreatePixelShader(convBlob->GetBufferPointer(), convBlob->GetBufferSize(), nullptr, &convertPsLinear))) {
+            if (err) *err = "Frame conversion shader (linear) creation failed";
             return false;
         }
         const D3D11_INPUT_ELEMENT_DESC il[] = {
@@ -528,6 +574,8 @@ bool CaptureEngine::Impl::StartWgc(std::string* err) {
         width = static_cast<int>(size.Width);
         height = static_cast<int>(size.Height);
         format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        cleanFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desktopFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
         return true;
     } catch (const winrt::hresult_error& e) {
         if (err) *err = "Windows Graphics Capture: " + WideToUtf8(std::wstring(e.message().c_str())) + FormatStr(" (0x%08X)", static_cast<unsigned>(e.code().value));
@@ -579,16 +627,25 @@ int CaptureEngine::Impl::AcquireWindowFrame(uint32_t timeoutMs, std::string* err
         nd.CPUAccessFlags = 0;
         nd.MiscFlags = 0;
         cleanTex.Reset();
+        cleanSrv.Reset();
         const HRESULT chr = device->CreateTexture2D(&nd, nullptr, &cleanTex);
         if (FAILED(chr)) {
             if (err) *err = FormatStr("CreateTexture2D(clean frame) failed (0x%08X)", static_cast<unsigned>(chr));
             return kError;
         }
+        if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+            if (FAILED(device->CreateShaderResourceView(cleanTex.Get(), nullptr, &cleanSrv))) {
+                if (err) *err = "CreateShaderResourceView(clean frame) failed";
+                return kError;
+            }
+        }
         cleanDesc = nd;
-        const bool changed = static_cast<int>(td.Width) != width || static_cast<int>(td.Height) != height || td.Format != format;
+        const bool changed = static_cast<int>(td.Width) != width || static_cast<int>(td.Height) != height || td.Format != cleanFormat;
         width = static_cast<int>(td.Width);
         height = static_cast<int>(td.Height);
-        format = td.Format;
+        cleanFormat = td.Format;
+        format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM) SR_INFO("capture(window): frame format %s (%dx%d) -> BGRA8 via shader", DxgiFormatName(td.Format), width, height);
         if (changed) {
             sizeChanged = true;
             sizeChangedW = width;
@@ -652,7 +709,8 @@ bool CaptureEngine::Open(int monitorIndex, bool captureCursor, std::string* err)
         std::string lerr;
         if (d.CreateDeviceAndDuplication(&lerr)) {
             d.open = true;
-            SR_INFO("Capture opened: monitor %d %dx%d (display %s)", monitorIndex, d.width, d.height, WideToUtf8(d.display.deviceName).c_str());
+            SR_INFO("Capture opened: monitor %d %dx%d (display %s, desktop format %s -> BGRA8%s)", monitorIndex, d.width, d.height,
+                    WideToUtf8(d.display.deviceName).c_str(), DxgiFormatName(d.desktopFormat), d.desktopFormat == DXGI_FORMAT_B8G8R8A8_UNORM ? "" : " via shader");
             return true;
         }
         d.ReleaseAll();
@@ -779,17 +837,29 @@ int CaptureEngine::AcquireFrame(uint32_t timeoutMs, std::string* err) {
         nd.CPUAccessFlags = 0;
         nd.MiscFlags = 0;
         d.cleanTex.Reset();
+        d.cleanSrv.Reset();
         const HRESULT chr = d.device->CreateTexture2D(&nd, nullptr, &d.cleanTex);
         if (FAILED(chr)) {
             d.dupl->ReleaseFrame();
             if (err) *err = FormatStr("CreateTexture2D(clean frame) failed (0x%08X)", static_cast<unsigned>(chr));
             return kError;
         }
+        if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+            if (FAILED(d.device->CreateShaderResourceView(d.cleanTex.Get(), nullptr, &d.cleanSrv))) {
+                d.dupl->ReleaseFrame();
+                if (err) *err = "CreateShaderResourceView(clean frame) failed";
+                return kError;
+            }
+        }
         d.cleanDesc = nd;
-        const bool changed = static_cast<int>(td.Width) != d.width || static_cast<int>(td.Height) != d.height || td.Format != d.format;
+        const bool changed = static_cast<int>(td.Width) != d.width || static_cast<int>(td.Height) != d.height || td.Format != d.cleanFormat;
         d.width = static_cast<int>(td.Width);
         d.height = static_cast<int>(td.Height);
-        d.format = td.Format;
+        d.cleanFormat = td.Format;
+        d.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        d.desktopFormat = td.Format;
+        SR_INFO("capture: clean texture %dx%d format %s -> BGRA8%s", d.width, d.height, DxgiFormatName(td.Format),
+                td.Format == DXGI_FORMAT_B8G8R8A8_UNORM ? "" : " via shader");
         if (changed) {
             d.sizeChanged = true;
             d.sizeChangedW = d.width;
@@ -809,8 +879,68 @@ bool CaptureEngine::RenderWithCursor(ID3D11Texture2D* target, std::string* err) 
         if (err) *err = "Capture is not open";
         return false;
     }
-    // Copy the clean frame into the caller's work texture, then alpha-blend the cursor on top.
-    d.context->CopyResource(target, d.cleanTex.Get());
+    D3D11_TEXTURE2D_DESC tdesc{};
+    target->GetDesc(&tdesc);
+    // SDR BGRA8 frames take the plain GPU copy path. HDR/10-bit desktops (R10G10B10A2, R16G16B16A16_FLOAT)
+    // are normalized to BGRA8 with a fullscreen shader first: VideoProcessor input views for those formats are
+    // rejected by some NVIDIA drivers (CreateVideoProcessorInputView E_INVALIDARG), while BGRA8 always works.
+    if (d.cleanFormat == DXGI_FORMAT_B8G8R8A8_UNORM) {
+        d.context->CopyResource(target, d.cleanTex.Get());
+    } else {
+        if (!d.EnsureCursorPipeline(err)) return false;
+        if (!d.cleanSrv) {
+            if (err) *err = "Frame conversion: source texture view is unavailable";
+            return false;
+        }
+        if (!d.cachedRtv || d.cachedRtvTexture.Get() != target) {
+            d.cachedRtv.Reset();
+            d.cachedRtvTexture = target;
+            if (FAILED(d.device->CreateRenderTargetView(target, nullptr, &d.cachedRtv))) {
+                if (err) *err = "Frame conversion: CreateRenderTargetView failed";
+                return false;
+            }
+        }
+        const CursorVertex verts[4] = {
+            {-1.0f, 1.0f, 0.0f, 0.0f},
+            {1.0f, 1.0f, 1.0f, 0.0f},
+            {-1.0f, -1.0f, 0.0f, 1.0f},
+            {1.0f, -1.0f, 1.0f, 1.0f},
+        };
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(d.context->Map(d.vb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            if (err) *err = "Frame conversion: Map vertex buffer failed";
+            return false;
+        }
+        std::memcpy(mapped.pData, verts, sizeof(verts));
+        d.context->Unmap(d.vb.Get(), 0);
+        ID3D11DeviceContext* ctx = d.context.Get();
+        D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(tdesc.Width), static_cast<float>(tdesc.Height), 0.0f, 1.0f};
+        ctx->RSSetViewports(1, &vp);
+        ctx->IASetInputLayout(d.layout.Get());
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        const UINT stride = sizeof(CursorVertex);
+        const UINT zero = 0;
+        ID3D11Buffer* vb = d.vb.Get();
+        ctx->IASetVertexBuffers(0, 1, &vb, &stride, &zero);
+        ctx->VSSetShader(d.vs.Get(), nullptr, 0);
+        ID3D11PixelShader* cps = (d.cleanFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) ? d.convertPsLinear.Get() : d.convertPsUnorm.Get();
+        ctx->PSSetShader(cps, nullptr, 0);
+        ID3D11ShaderResourceView* csrv = d.cleanSrv.Get();
+        ctx->PSSetShaderResources(0, 1, &csrv);
+        ID3D11SamplerState* csamp = d.sampler.Get();
+        ctx->PSSetSamplers(0, 1, &csamp);
+        ID3D11RenderTargetView* crtv = d.cachedRtv.Get();
+        ctx->OMSetRenderTargets(1, &crtv, nullptr);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        ctx->Draw(4, 0);
+        // Restore neutral pipeline state so the cursor pass and VideoProcessor start clean.
+        ID3D11RenderTargetView* nullRtv = nullptr;
+        ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        ctx->PSSetShaderResources(0, 1, &nullSrv);
+        ID3D11Buffer* nullBuf = nullptr;
+        ctx->IASetVertexBuffers(0, 1, &nullBuf, &stride, &zero);
+    }
     if (d.windowMode || !d.captureCursor || !d.cursorVisible || !d.hasShape) return true;
     if (!d.EnsureCursorPipeline(err)) return false;
     if (d.shapeDirty || d.cursorTexW <= 0) {
@@ -843,8 +973,6 @@ bool CaptureEngine::RenderWithCursor(ID3D11Texture2D* target, std::string* err) 
     }
     if (!d.cursorSrv) return true;
 
-    D3D11_TEXTURE2D_DESC tdesc{};
-    target->GetDesc(&tdesc);
     if (!d.cachedRtv || d.cachedRtvTexture.Get() != target) {
         d.cachedRtv.Reset();
         d.cachedRtvTexture = target;
@@ -934,6 +1062,7 @@ bool CaptureEngine::Recover(std::string* err) {
     SR_INFO("capture: access lost, recreating desktop duplication");
     d.dupl.Reset();
     d.cleanTex.Reset();
+    d.cleanSrv.Reset();
     d.cachedRtv.Reset();
     d.cachedRtvTexture.Reset();
     std::string lerr;
@@ -949,14 +1078,15 @@ bool CaptureEngine::Recover(std::string* err) {
                 const int nw = static_cast<int>(dd.ModeDesc.Width);
                 const int nh = static_cast<int>(dd.ModeDesc.Height);
                 const DXGI_FORMAT nf = IsSupportedFrameFormat(dd.ModeDesc.Format) ? dd.ModeDesc.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
-                if (nw != d.width || nh != d.height || nf != d.format) {
+                d.desktopFormat = nf;
+                d.cleanFormat = nf;
+                if (nw != d.width || nh != d.height) {
                     d.width = nw;
                     d.height = nh;
-                    d.format = nf;
                     d.sizeChanged = true;
                     d.sizeChangedW = nw;
                     d.sizeChangedH = nh;
-                    d.sizeChangedFormat = nf;
+                    d.sizeChangedFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
                 }
                 return true;
             }

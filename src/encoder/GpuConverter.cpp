@@ -168,7 +168,10 @@ int GpuConverter::Convert(ID3D11Texture2D* sourceTexture, std::string* err) {
         ivd.Texture2D.ArraySlice = 0;
         const HRESULT hr = d.videoDevice->CreateVideoProcessorInputView(sourceTexture, d.enumerator.Get(), &ivd, &d.cachedInputView);
         if (FAILED(hr)) {
-            if (err) *err = FormatStr("CreateVideoProcessorInputView failed (0x%08X)", static_cast<unsigned>(hr));
+            D3D11_TEXTURE2D_DESC sd{};
+            sourceTexture->GetDesc(&sd);
+            if (err) *err = FormatStr("CreateVideoProcessorInputView failed (0x%08X, format %u, bind 0x%X, %ux%u)", static_cast<unsigned>(hr),
+                                      static_cast<unsigned>(sd.Format), static_cast<unsigned>(sd.BindFlags), sd.Width, sd.Height);
             d.cachedInputTexture = nullptr;
             return -1;
         }
