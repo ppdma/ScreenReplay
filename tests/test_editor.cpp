@@ -522,3 +522,56 @@ TEST_CASE(editor_export_zoom_watermark_and_pitch_preserving_speed) {
     CHECK(FileExists(frameBmp));
     DeleteFileW(frameBmp.c_str());
 }
+
+TEST_CASE(editor_slowmo_zone_mapping_and_export) {
+    ClipEditProject p;
+    p.trimStartSec = 0.0;
+    p.trimEndSec = 2.0;
+    p.speed = 1.0;
+    p.slowmoEnabled = true;
+    p.slowmoStartSec = 0.5;
+    p.slowmoEndSec = 1.5;
+    p.slowmoSpeed = 0.5;
+    const ClipTimeMap m = BuildClipTimeMap(p);
+    CHECK_NEAR(m.TotalOutputSec(), 3.0, 1e-6);  // 0.5 @1x + 1.0 @0.5x (2.0 s) + 0.5 @1x
+    CHECK_NEAR(m.OutputFromSource(0.5), 0.5, 1e-6);
+    CHECK_NEAR(m.OutputFromSource(1.0), 1.5, 1e-6);
+    CHECK_NEAR(m.OutputFromSource(1.5), 2.5, 1e-6);
+    CHECK_NEAR(m.SourceFromOutput(1.5), 1.0, 1e-6);
+    CHECK_NEAR(m.SourceFromOutput(2.5), 1.5, 1e-6);
+    CHECK_NEAR(m.SourceFromOutput(1.0), 0.75, 1e-6);
+    CHECK_NEAR(p.OutputDurationSec(), 3.0, 1e-6);
+
+    const std::wstring ff = FindFfmpeg();
+    const NvencInfo nv = NvEncoder::Probe();
+    if (ff.empty() || !nv.available || !nv.h264) {
+        std::printf("  (ffmpeg CLI or NVENC H.264 unavailable, skipping slow-mo export test)\n");
+        return;
+    }
+    EnsureDir(kEditorDir());
+    const std::wstring src = JoinPath(kEditorDir(), L"slowmo_src.mp4");
+    const std::wstring out = JoinPath(kEditorDir(), L"slowmo_out.mp4");
+    DeleteFileW(src.c_str());
+    DeleteFileW(out.c_str());
+    CHECK(MakeEditorTestVideo(src, 2.5));
+    ClipExportRequest req;
+    req.inputPath = src;
+    req.outputPath = out;
+    req.project = p;
+    req.codec = VideoCodec::H264;
+    req.bitrateMbps = 8;
+    req.preset = "P3";
+    ClipExportProgress progress;
+    std::wstring err;
+    CHECK(ExportClip(req, progress, &err));
+    if (!err.empty()) std::printf("  export error: %s\n", WideToUtf8(err).c_str());
+    CHECK(FileExists(out));
+    MediaRemuxer::MediaInfo info;
+    std::string merr;
+    CHECK(MediaRemuxer::Probe(out, info, &merr));
+    CHECK_EQ(info.width, 640);
+    CHECK_EQ(info.height, 360);
+    CHECK_NEAR(info.fps, 30.0, 0.2);
+    CHECK_NEAR(info.durationSec, 3.0, 0.15);
+    CHECK_EQ(info.audioTracks, 1);
+}

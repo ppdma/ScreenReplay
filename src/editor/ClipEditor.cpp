@@ -244,6 +244,11 @@ struct AudioTrackDecoder {
     bool atempoTried = false;
     bool useAtempo = false;
     int64_t inSamples = 0;
+    // Slow-mo zone support: collect trimmed 48 kHz stereo PCM for the clip and remap source time zones.
+    bool slowmo = false;
+    double slow0 = 0.0, slow1 = 0.0, slowSpeed = 0.5;
+    std::vector<float>* rawOut = nullptr;
+    std::vector<float> pcmAll;
 
     ~AudioTrackDecoder() {
         if (fg) avfilter_graph_free(&fg);
@@ -254,6 +259,10 @@ struct AudioTrackDecoder {
 
 void FeedAac(AudioTrackDecoder& t, const float* data, int frames) {
     if (frames <= 0) return;
+    if (t.rawOut) {
+        t.rawOut->insert(t.rawOut->end(), data, data + static_cast<size_t>(frames) * 2);
+        return;
+    }
     const int64_t startPtsUs = t.outSamples * 1000000LL / 48000;
     t.enc->EncodeInterleaved(data, frames, startPtsUs, [&t](Packet&& p) { t.packets.push_back(std::move(p)); });
     t.outSamples += frames;
@@ -436,10 +445,14 @@ void EncodeAudioFrame(AudioTrackDecoder& t, AVFrame* frame, double startSec, dou
     std::vector<float> out(static_cast<size_t>(std::max(1, outCap)) * 2);
     uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(out.data())};
     const int got = swr_convert(t.swr, outPtrs, outCap, inPtrs, keep);
-    if (got > 0) HandlePcm(t, out.data(), got);
+    if (got > 0) {
+        if (t.slowmo) t.pcmAll.insert(t.pcmAll.end(), out.data(), out.data() + static_cast<size_t>(got) * 2);
+        else HandlePcm(t, out.data(), got);
+    }
 }
 
-bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double endSec, double speed, bool preservePitch, int bitrateKbps,
+bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double endSec, double speed, bool preservePitch, bool slowmo,
+                          double slowStart, double slowEnd, double slowSpeed, int bitrateKbps,
                           std::vector<DecodedAudio>& out, std::string* err) {
     AVFormatContext* fmt = nullptr;
     if (!OpenInput(inputPath, &fmt, err)) return false;
@@ -455,6 +468,10 @@ bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double
         t->trackId = trackId++;
         t->speed = speed;
         t->preservePitch = preservePitch;
+        t->slowmo = slowmo;
+        t->slow0 = slowStart;
+        t->slow1 = slowEnd;
+        t->slowSpeed = slowSpeed;
         t->dec = avcodec_alloc_context3(codec);
         if (!t->dec || avcodec_parameters_to_context(t->dec, st->codecpar) < 0 || avcodec_open2(t->dec, codec, nullptr) < 0) {
             SR_WARN("clip export: cannot open audio decoder for stream %u", i);
@@ -509,9 +526,46 @@ bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double
             std::vector<float> out(static_cast<size_t>(std::max(1, outCap)) * 2);
             uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(out.data())};
             const int got = swr_convert(tr->swr, outPtrs, outCap, nullptr, 0);
-            if (got > 0) HandlePcm(*tr, out.data(), got);
+            if (got > 0) {
+                if (tr->slowmo) tr->pcmAll.insert(tr->pcmAll.end(), out.data(), out.data() + static_cast<size_t>(got) * 2);
+                else HandlePcm(*tr, out.data(), got);
+            }
         }
-        if (tr->speed != 1.0) {
+        if (tr->slowmo) {
+            // Split collected clip PCM into: global speed | slow-mo zone | global speed and time-stretch each zone.
+            const double sr = 48000.0;
+            const int totalFrames = static_cast<int>(tr->pcmAll.size() / 2);
+            const int f0 = std::clamp(static_cast<int>(std::llround((tr->slow0 - startSec) * sr)), 0, totalFrames);
+            const int f1 = std::clamp(static_cast<int>(std::llround((tr->slow1 - startSec) * sr)), 0, totalFrames);
+            std::vector<float> processed;
+            processed.reserve(tr->pcmAll.size() * 2);
+            auto processZone = [&](int from, int to, double zoneSpeed) {
+                if (to <= from) return;
+                const float* data = tr->pcmAll.data() + static_cast<size_t>(from) * 2;
+                const int frames = to - from;
+                if (std::fabs(zoneSpeed - 1.0) < 1e-6) {
+                    processed.insert(processed.end(), data, data + static_cast<size_t>(frames) * 2);
+                    return;
+                }
+                AudioTrackDecoder tmp;
+                tmp.speed = zoneSpeed;
+                tmp.preservePitch = tr->preservePitch;
+                tmp.trackId = tr->trackId;
+                tmp.rawOut = &processed;
+                HandlePcm(tmp, data, frames);
+                if (tmp.useAtempo) FlushAtempo(tmp);
+                else DrainSpeed(tmp, true);
+            };
+            processZone(0, f0, tr->speed);
+            processZone(f0, f1, tr->slowSpeed);
+            processZone(f1, totalFrames, tr->speed);
+            for (size_t off = 0; off + 2 <= processed.size();) {
+                const int n = static_cast<int>(std::min<size_t>(4800, (processed.size() - off) / 2));
+                FeedAac(*tr, processed.data() + off, n);
+                off += static_cast<size_t>(n) * 2;
+            }
+            tr->pcmAll.clear();
+        } else if (tr->speed != 1.0) {
             if (tr->useAtempo) FlushAtempo(*tr);
             else DrainSpeed(*tr, true);
         }
@@ -673,10 +727,58 @@ bool ClipEditProject::IsActive(const ClipAnnotation& a, double clipTimeSec) cons
     return true;
 }
 
-double ClipEditProject::OutputDurationSec() const {
-    const double srcDur = std::max(0.0, trimEndSec - trimStartSec);
-    return srcDur / std::clamp(speed, 0.25, 4.0);
+double ClipTimeMap::OutputFromSource(double srcSec) const {
+    if (src.empty()) return 0.0;
+    if (srcSec <= src.front()) return 0.0;
+    for (size_t i = 1; i < src.size(); ++i) {
+        if (srcSec <= src[i]) {
+            const double ds = src[i] - src[i - 1];
+            const double t = ds > 1e-9 ? (srcSec - src[i - 1]) / ds : 0.0;
+            return out[i - 1] + t * (out[i] - out[i - 1]);
+        }
+    }
+    return out.back();
 }
+
+double ClipTimeMap::SourceFromOutput(double outSec) const {
+    if (out.empty()) return 0.0;
+    if (outSec <= out.front()) return src.front();
+    for (size_t i = 1; i < out.size(); ++i) {
+        if (outSec <= out[i]) {
+            const double dOut = out[i] - out[i - 1];
+            const double t = dOut > 1e-9 ? (outSec - out[i - 1]) / dOut : 0.0;
+            return src[i - 1] + t * (src[i] - src[i - 1]);
+        }
+    }
+    return src.back();
+}
+
+ClipTimeMap BuildClipTimeMap(const ClipEditProject& p) {
+    ClipTimeMap m;
+    const double a = std::max(0.0, p.trimStartSec);
+    const double b = std::max(a, p.trimEndSec);
+    m.src.push_back(a);
+    m.out.push_back(0.0);
+    if (b <= a) return m;
+    const double base = std::clamp(p.speed, 0.25, 4.0);
+    double z0 = std::max(a, std::min(b, std::min(p.slowmoStartSec, p.slowmoEndSec)));
+    double z1 = std::min(b, std::max(a, std::max(p.slowmoStartSec, p.slowmoEndSec)));
+    if (!p.slowmoEnabled || z1 <= z0 + 0.01) {
+        m.src.push_back(b);
+        m.out.push_back((b - a) / base);
+        return m;
+    }
+    const double slow = std::clamp(p.slowmoSpeed, 0.1, 0.99);
+    m.src.push_back(z0);
+    m.out.push_back((z0 - a) / base);
+    m.src.push_back(z1);
+    m.out.push_back(m.out.back() + (z1 - z0) / slow);
+    m.src.push_back(b);
+    m.out.push_back(m.out.back() + (b - z1) / base);
+    return m;
+}
+
+double ClipEditProject::OutputDurationSec() const { return BuildClipTimeMap(*this).TotalOutputSec(); }
 
 void ClipCropGeometry(int aspect, int srcWidth, int srcHeight, int& outWidth, int& outHeight, double* normX, double* normY, double* normW,
                       double* normH) {
@@ -754,6 +856,10 @@ std::string ClipProjectToJson(const ClipEditProject& p) {
     j.Set("trimEndSec", p.trimEndSec);
     j.Set("speed", std::clamp(p.speed, 0.25, 4.0));
     j.Set("preservePitch", p.preservePitch);
+    j.Set("slowmoEnabled", p.slowmoEnabled);
+    j.Set("slowmoStartSec", p.slowmoStartSec);
+    j.Set("slowmoEndSec", p.slowmoEndSec);
+    j.Set("slowmoSpeed", p.slowmoSpeed);
     j.Set("aspect", std::clamp(p.aspect, 0, 3));
     j.Set("watermarkEnabled", p.watermarkEnabled);
     j.Set("watermarkText", p.watermarkText);
@@ -792,6 +898,10 @@ bool ClipProjectFromJson(const std::string& json, ClipEditProject& p, std::strin
     if (out.trimEndSec > 0.0 && out.trimEndSec < out.trimStartSec) std::swap(out.trimStartSec, out.trimEndSec);
     out.speed = std::clamp(j.GetDouble("speed", 1.0), 0.25, 4.0);
     out.preservePitch = j.GetBool("preservePitch", true);
+    out.slowmoEnabled = j.GetBool("slowmoEnabled", false);
+    out.slowmoStartSec = std::max(0.0, j.GetDouble("slowmoStartSec", 0.0));
+    out.slowmoEndSec = std::max(0.0, j.GetDouble("slowmoEndSec", 0.0));
+    out.slowmoSpeed = std::clamp(j.GetDouble("slowmoSpeed", 0.5), 0.1, 0.99);
     out.aspect = std::clamp(j.GetInt("aspect", 0), 0, 3);
     out.watermarkEnabled = j.GetBool("watermarkEnabled", false);
     out.watermarkText = j.GetString("watermarkText", "ScreenReplay");
@@ -1051,7 +1161,9 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
     if (proj.trimEndSec <= proj.trimStartSec + 0.05) return fail(L"Некорректный диапазон обрезки: конец должен быть больше начала");
     proj.speed = std::clamp(proj.speed, 0.25, 4.0);
     proj.aspect = std::clamp(proj.aspect, 0, 3);
-    const double outDuration = (proj.trimEndSec - proj.trimStartSec) / proj.speed;
+    const bool hasSlowmo = proj.slowmoEnabled && proj.slowmoEndSec > proj.slowmoStartSec + 0.01;
+    const ClipTimeMap timeMap = BuildClipTimeMap(proj);
+    const double outDuration = timeMap.TotalOutputSec();
     const int srcW = info.width, srcH = info.height;
     int W = srcW, H = srcH;
     double cropX = 0.0, cropY = 0.0, cropW = 1.0, cropH = 1.0;
@@ -1064,7 +1176,7 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
     // 1) Audio: decode all source audio streams and re-encode to AAC tracks (with varispeed when speed != 1).
     std::vector<DecodedAudio> audio;
     std::string aerr;
-    if (!EncodeAllAudioTracks(req.inputPath, proj.trimStartSec, proj.trimEndSec, proj.speed, proj.preservePitch, 192, audio, &aerr)) return fail(L"Ошибка обработки звука: " + Utf8ToWide(aerr));
+    if (!EncodeAllAudioTracks(req.inputPath, proj.trimStartSec, proj.trimEndSec, proj.speed, proj.preservePitch, hasSlowmo, proj.slowmoStartSec, proj.slowmoEndSec, proj.slowmoSpeed, 192, audio, &aerr)) return fail(L"Ошибка обработки звука: " + Utf8ToWide(aerr));
     size_t audioPacketsTotal = 0;
     for (const auto& a : audio) audioPacketsTotal += a.packets.size();
     SR_INFO("clip export: %dx%d (source %dx%d) @ %d fps, %.2f s out (%.2f s source, speed %.2fx, aspect %d), %d frames, %zu audio track(s), %zu audio packets",
@@ -1177,7 +1289,7 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
             return fail(L"Экспорт отменён");
         }
         // Output timeline -> source time: slow motion (speed < 1) repeats frames, speed > 1 drops them.
-        const double target = proj.trimStartSec + (i * frameDt) * proj.speed;
+        const double target = timeMap.SourceFromOutput(i * frameDt);
         // Pick the newest decoded frame whose PTS does not exceed the target time.
         while (haveNext && nextPts <= target + 1e-4) {
             av_frame_unref(cur.p);

@@ -218,6 +218,7 @@ private:
     std::vector<std::wstring> editorStripBmps_;   // filmstrip thumbnails (cache files)
     std::wstring editorStripSource_;
     std::wstring editorWatermarkText_;
+    std::wstring editorSlowStartText_, editorSlowEndText_;
     std::vector<ClipEditProject> editorUndo_;
     std::vector<ClipEditProject> editorRedo_;
     std::vector<float> perfHistFps_, perfHistLatency_, perfHistGpu_, perfHistCpu_;

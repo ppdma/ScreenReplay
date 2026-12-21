@@ -36,6 +36,11 @@ struct ClipEditProject {
     double trimEndSec = 0.0;    // 0 = until the end
     double speed = 1.0;         // 0.25..4.0; output duration = (trimEnd - trimStart) / speed
     bool preservePitch = true;  // time-stretch audio (FFmpeg atempo) instead of varispeed; falls back to varispeed if unavailable
+    // Optional slow-motion zone in SOURCE seconds (inside trimStart..trimEnd); outside it project.speed applies.
+    bool slowmoEnabled = false;
+    double slowmoStartSec = 0.0;
+    double slowmoEndSec = 0.0;
+    double slowmoSpeed = 0.5;
     int aspect = 0;             // ClipAspect
     // Text watermark burned into every exported frame (preview shows it too).
     bool watermarkEnabled = false;
@@ -56,6 +61,16 @@ void ClipCropGeometry(int aspect, int srcWidth, int srcHeight, int& outWidth, in
 // Normalized source rectangle visible at clipTimeSec: starts from the base aspect crop and applies smooth zoom
 // annotations (type Zoom: x1,y1 = focus point in output coordinates, startSec..endSec = effect window,
 // size = zoom percentage, e.g. 150 = 1.5x). Returns the base rectangle when no zoom is active.
+// Piecewise-linear map between source time and output (clip) time for global speed + optional slowmo zone.
+struct ClipTimeMap {
+    std::vector<double> src;  // breakpoints in source seconds
+    std::vector<double> out;  // matching output seconds
+    double TotalOutputSec() const { return out.empty() ? 0.0 : out.back(); }
+    double OutputFromSource(double srcSec) const;
+    double SourceFromOutput(double outSec) const;
+};
+ClipTimeMap BuildClipTimeMap(const ClipEditProject& p);
+
 struct ClipViewRect {
     double x = 0.0, y = 0.0, w = 1.0, h = 1.0;
 };

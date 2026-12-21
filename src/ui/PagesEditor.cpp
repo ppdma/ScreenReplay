@@ -259,6 +259,13 @@ void App::OpenEditor(const std::wstring& videoPath) {
     editorProject_.watermarkCorner = std::clamp(editorProject_.watermarkCorner, 0, 3);
     editorProject_.watermarkSize = std::clamp(editorProject_.watermarkSize, 10, 120);
     editorProject_.watermarkOpacity = std::clamp(editorProject_.watermarkOpacity, 0, 100);
+    editorProject_.slowmoSpeed = std::clamp(editorProject_.slowmoSpeed, 0.1, 0.99);
+    editorProject_.slowmoStartSec = std::clamp(editorProject_.slowmoStartSec, editorProject_.trimStartSec, editorProject_.trimEndSec);
+    editorProject_.slowmoEndSec = std::clamp(editorProject_.slowmoEndSec, editorProject_.slowmoStartSec, editorProject_.trimEndSec);
+    if (editorProject_.slowmoEndSec <= editorProject_.slowmoStartSec + 0.05) {
+        editorProject_.slowmoStartSec = editorProject_.trimStartSec;
+        editorProject_.slowmoEndSec = std::min(editorProject_.trimEndSec, editorProject_.trimStartSec + 2.0);
+    }
     for (auto& a : editorProject_.annotations) {
         if (a.type == AnnotationType::Zoom) {
             a.size = std::clamp(a.size, 110, 400);
@@ -268,6 +275,8 @@ void App::OpenEditor(const std::wstring& videoPath) {
         }
     }
     editorWatermarkText_ = Utf8ToWide(editorProject_.watermarkText);
+    editorSlowStartText_ = FormatStrW(L"%.2f", editorProject_.slowmoStartSec);
+    editorSlowEndText_ = FormatStrW(L"%.2f", editorProject_.slowmoEndSec);
     editorUndo_.clear();
     editorRedo_.clear();
 
@@ -349,6 +358,8 @@ void App::EditorUndo() {
     editorDragIndex_ = -1;
     editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
     editorWatermarkText_ = Utf8ToWide(editorProject_.watermarkText);
+    editorSlowStartText_ = FormatStrW(L"%.2f", editorProject_.slowmoStartSec);
+    editorSlowEndText_ = FormatStrW(L"%.2f", editorProject_.slowmoEndSec);
     editorFrameBmpTime_ = -1.0;
     editorStripSource_.clear();
     editorProjectDirty_ = true;
@@ -372,6 +383,8 @@ void App::EditorRedo() {
     editorDragIndex_ = -1;
     editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
     editorWatermarkText_ = Utf8ToWide(editorProject_.watermarkText);
+    editorSlowStartText_ = FormatStrW(L"%.2f", editorProject_.slowmoStartSec);
+    editorSlowEndText_ = FormatStrW(L"%.2f", editorProject_.slowmoEndSec);
     editorFrameBmpTime_ = -1.0;
     editorStripSource_.clear();
     editorProjectDirty_ = true;
@@ -382,10 +395,10 @@ void App::EditorRedo() {
 
 void App::EnsureEditorFrame() {
     if (editorSourcePath_.empty()) return;
-    const double outDur = std::max(0.0, editorProject_.OutputDurationSec());
+    const ClipTimeMap tm = BuildClipTimeMap(editorProject_);
+    const double outDur = std::max(0.0, tm.TotalOutputSec());
     const double ct = std::clamp(editorPlayheadSec_, 0.0, outDur);
-    const double speed = std::clamp(editorProject_.speed, 0.25, 4.0);
-    const double t = std::clamp(editorProject_.trimStartSec + ct * speed, 0.0, std::max(0.0, editorDurationSec_ - 0.01));
+    const double t = std::clamp(tm.SourceFromOutput(ct), 0.0, std::max(0.0, editorDurationSec_ - 0.01));
     if (editorFrameBmpSource_ == editorSourcePath_ && editorFrameBmpTime_ >= 0.0 && std::fabs(editorFrameBmpTime_ - t) < 0.03 && !editorFrameBmpPath_.empty()) return;
     const std::wstring dir = JoinPath(DefaultDataDir(), L"cache\\editor");
     EnsureDir(dir);
@@ -487,7 +500,7 @@ void App::DrawEditorPage(float x, float y, float w) {
     };
     auto commitEditorField = [&]() {
         const int ae = uiState_.activeEdit;
-        if (ae == 7801 || ae == 7803 || ae == 7804 || ae == 7805 || ae == 7806 || ae == 7830) {
+        if (ae == 7801 || ae == 7803 || ae == 7804 || ae == 7805 || ae == 7806 || ae == 7830 || ae == 7840 || ae == 7841) {
             if (uiState_.editTarget) *uiState_.editTarget = uiState_.editBuffer;
             uiState_.activeEdit = -1;
             uiState_.editTarget = nullptr;
@@ -576,6 +589,25 @@ void App::DrawEditorPage(float x, float y, float w) {
             markDirty();
         }
     };
+    auto syncSlowmo = [&]() {
+        if (uiState_.activeEdit == 7840 || uiState_.activeEdit == 7841) return;
+        double a = std::atof(WideToUtf8(editorSlowStartText_).c_str());
+        double b = std::atof(WideToUtf8(editorSlowEndText_).c_str());
+        if (!std::isfinite(a)) a = editorProject_.slowmoStartSec;
+        if (!std::isfinite(b)) b = editorProject_.slowmoEndSec;
+        a = std::clamp(a, 0.0, dur);
+        b = std::clamp(b, 0.0, dur);
+        if (b < a + 0.05) b = std::min(dur, a + 0.1);
+        if (std::fabs(a - editorProject_.slowmoStartSec) > 1e-4 || std::fabs(b - editorProject_.slowmoEndSec) > 1e-4) {
+            PushEditorUndo();
+            editorProject_.slowmoStartSec = a;
+            editorProject_.slowmoEndSec = b;
+            editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
+            markDirty();
+        }
+        editorSlowStartText_ = FormatStrW(L"%.2f", editorProject_.slowmoStartSec);
+        editorSlowEndText_ = FormatStrW(L"%.2f", editorProject_.slowmoEndSec);
+    };
 
     // ----- Toolbar ---------------------------------------------------------------------------
     ui_->Panel(x, y, w, 70.0f, kPanel, kBorder, 12.0f);
@@ -610,6 +642,7 @@ void App::DrawEditorPage(float x, float y, float w) {
             syncTrim();
             syncSelected();
             syncWatermark();
+            syncSlowmo();
             StartEditorExport();
         }
         if (ui_->Button(7704, x + w - 310, y + 17, 132, 36, L"Сохранить проект", ButtonStyle::Secondary)) {
@@ -618,6 +651,7 @@ void App::DrawEditorPage(float x, float y, float w) {
             syncTrim();
             syncSelected();
             syncWatermark();
+            syncSlowmo();
             SaveEditorProject();
             SetStatus(L"Проект сохранён: " + FileNameOf(ClipProjectPath(editorSourcePath_)), false);
         }
@@ -642,17 +676,19 @@ void App::DrawEditorPage(float x, float y, float w) {
     const float trimY = trackTop + trackH + 30.0f;
     const float trimButtonsY = trimY + 64.0f;
     const float optionsY = trimButtonsY + 46.0f;
-    const float leftPanelH = (optionsY + 104.0f) - y;
+    const float smBaseY = optionsY + 98.0f;
+    const float leftPanelH = (optionsY + 104.0f + (editorProject_.slowmoEnabled ? 100.0f : 0.0f)) - y;
     editorPreviewRect_ = D2D1::RectF(px, py, px + pw, py + ph);
 
     loadSelectionFields();
     syncTrim();
     syncSelected();
     syncWatermark();
+    syncSlowmo();
     const double clipDur = std::max(0.05, editorProject_.OutputDurationSec());
     auto clipTimeNow = [&]() { return std::clamp(editorPlayheadSec_, 0.0, clipDur); };
     auto currentSourceTime = [&]() {
-        return std::clamp(editorProject_.trimStartSec + clipTimeNow() * std::clamp(editorProject_.speed, 0.25, 4.0), 0.0, dur);
+        return std::clamp(BuildClipTimeMap(editorProject_).SourceFromOutput(clipTimeNow()), 0.0, dur);
     };
 
     // ----- Left: preview panel ----------------------------------------------------------------
@@ -924,8 +960,8 @@ void App::DrawEditorPage(float x, float y, float w) {
         ui_->StrokeRect(selX0 - 1.0f, trackTop - 1.0f, bandW + 2.0f, trackH + 2.0f, kAccent, 4.0f, 2.0f);
         ui_->StrokeRect(trackX, trackTop, trackW, trackH, kBorderLight, 5.0f, 1.0f);
         // Current playhead inside the selected range.
-        const float playX = std::clamp(trackX + static_cast<float>((editorProject_.trimStartSec + ct * speedNow) / dur) * trackW, trackX + 1.0f,
-                                       trackX + trackW - 1.0f);
+        const double playSrc = BuildClipTimeMap(editorProject_).SourceFromOutput(ct);
+        const float playX = std::clamp(trackX + static_cast<float>(playSrc / dur) * trackW, trackX + 1.0f, trackX + trackW - 1.0f);
         ui_->Line(playX, trackTop + 3.0f, playX, trackTop + trackH - 3.0f, Rgb(245, 247, 250), 2.0f);
         // Handles.
         auto drawHandle = [&](float hx, bool active) {
@@ -1013,6 +1049,37 @@ void App::DrawEditorPage(float x, float y, float w) {
             PushEditorUndo();
             editorProject_.preservePitch = !editorProject_.preservePitch;
             markDirty();
+        }
+        if (ui_->Toggle(7843, contentX, smBaseY, contentW, L"Замедление участка", L"", editorProject_.slowmoEnabled)) {
+            PushEditorUndo();
+            commitEditorField();
+            syncSlowmo();
+            editorProject_.slowmoEnabled = !editorProject_.slowmoEnabled;
+            if (editorProject_.slowmoEnabled) {
+                if (editorProject_.slowmoEndSec <= editorProject_.slowmoStartSec + 0.05) {
+                    editorProject_.slowmoStartSec = editorProject_.trimStartSec;
+                    editorProject_.slowmoEndSec = std::min(editorProject_.trimEndSec, editorProject_.trimStartSec + 2.0);
+                    editorSlowStartText_ = FormatStrW(L"%.2f", editorProject_.slowmoStartSec);
+                    editorSlowEndText_ = FormatStrW(L"%.2f", editorProject_.slowmoEndSec);
+                }
+            }
+            editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
+            markDirty();
+        }
+        if (editorProject_.slowmoEnabled) {
+            const float sfY = smBaseY + 42.0f;
+            ui_->Edit(7840, contentX, sfY, 105, L"Слоу-мо: с", editorSlowStartText_, L"0");
+            ui_->Edit(7841, contentX + 113, sfY, 105, L"Слоу-мо: по, с", editorSlowEndText_, L"0");
+            const std::vector<std::wstring> slowOpts = {L"0.25×", L"0.5×", L"0.75×"};
+            double sl = editorProject_.slowmoSpeed;
+            int slIdx = std::fabs(sl - 0.25) < 0.02 ? 0 : (std::fabs(sl - 0.75) < 0.02 ? 2 : 1);
+            const int newSl = ui_->Combo(7842, contentX + 230.0f, sfY, std::max(120.0f, contentW - 230.0f), L"Скорость участка", slowOpts, slIdx);
+            if (newSl != slIdx && newSl >= 0 && newSl < 3) {
+                PushEditorUndo();
+                editorProject_.slowmoSpeed = newSl == 0 ? 0.25 : (newSl == 2 ? 0.75 : 0.5);
+                editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
+                markDirty();
+            }
         }
     }
 
