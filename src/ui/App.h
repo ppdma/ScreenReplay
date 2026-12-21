@@ -209,6 +209,8 @@ private:
     std::wstring editorFrameBmpSource_;
     double editorFrameBmpTime_ = -1.0;
     uint64_t editorFrameSerial_ = 0;
+    std::vector<std::wstring> editorStripBmps_;   // filmstrip thumbnails (cache files)
+    std::wstring editorStripSource_;
     std::wstring editorTextValue_;
     std::wstring editorStartText_;
     std::wstring editorEndText_;

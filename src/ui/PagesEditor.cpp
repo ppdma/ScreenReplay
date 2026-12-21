@@ -21,7 +21,9 @@ struct ToolDef {
     const wchar_t* name;
     int tool;
 };
-const ToolDef kTools[] = {{L"Выбор", -1}, {L"Текст", 0}, {L"Стрелка", 1}, {L"Прямоугольник", 2}, {L"Овал", 3}, {L"Метка", 4}};
+const ToolDef kTools[] = {{L"Выбор", -1}, {L"Текст", 0}, {L"Стрелка", 1}, {L"Прямоугольник", 2},
+                          {L"Овал", 3}, {L"Метка", 4}, {L"Размытие", 5}};
+const double kEditorSpeeds[] = {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0};
 
 struct BoxPx {
     float x = 0, y = 0, w = 0, h = 0;
@@ -50,7 +52,8 @@ BoxPx AnnotationBBoxPx(const ClipAnnotation& a, const D2D1_RECT_F& pr) {
             break;
         }
         case AnnotationType::Rect:
-        case AnnotationType::Ellipse: {
+        case AnnotationType::Ellipse:
+        case AnnotationType::Blur: {
             b.x = pr.left + static_cast<float>(std::min(a.x1, a.x2)) * W;
             b.y = pr.top + static_cast<float>(std::min(a.y1, a.y2)) * H;
             b.w = static_cast<float>(std::fabs(a.x2 - a.x1)) * W;
@@ -73,6 +76,24 @@ BoxPx AnnotationBBoxPx(const ClipAnnotation& a, const D2D1_RECT_F& pr) {
 void DrawPreviewAnnotations(Ui& ui, const D2D1_RECT_F& pr, const ClipEditProject& proj, double clipTime, int selected) {
     const float W = pr.right - pr.left, H = pr.bottom - pr.top;
     const float scale = H / 1080.0f;
+    // Privacy blurs are drawn under vector annotations as a dark mosaic grid (export performs real pixelation).
+    for (const ClipAnnotation& a : proj.annotations) {
+        if (a.type != AnnotationType::Blur || !proj.IsActive(a, clipTime)) continue;
+        const float bx = std::min(pr.left + static_cast<float>(a.x1) * W, pr.left + static_cast<float>(a.x2) * W);
+        const float by = std::min(pr.top + static_cast<float>(a.y1) * H, pr.top + static_cast<float>(a.y2) * H);
+        const float bw = std::fabs(static_cast<float>(a.x2 - a.x1)) * W;
+        const float bh = std::fabs(static_cast<float>(a.y2 - a.y1)) * H;
+        if (bw < 1.0f || bh < 1.0f) continue;
+        const float block = std::max(4.0f, static_cast<float>(std::clamp(a.size, 8, 200)) * scale);
+        ui.FillRect(bx, by, bw, bh, Rgba(18, 22, 30, 170), 2.0f);
+        for (float gy = by + block; gy < by + bh; gy += block) ui.Line(bx, gy, bx + bw, gy, Rgba(255, 255, 255, 55), 1.0f);
+        for (float gx = bx + block; gx < bx + bw; gx += block) ui.Line(gx, by, gx, by + bh, Rgba(255, 255, 255, 55), 1.0f);
+        ui.StrokeRect(bx, by, bw, bh, Rgba(255, 255, 255, 140), 0.0f, 1.0f);
+        if (bw >= 58.0f) {
+            ui.Text(bx, by, bw, bh, L"Размытие", 10.0f, DWRITE_FONT_WEIGHT_NORMAL, Rgba(255, 255, 255, 215), DWRITE_TEXT_ALIGNMENT_CENTER, false,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
     int markerIndex = 0;
     for (size_t i = 0; i < proj.annotations.size(); ++i) {
         const ClipAnnotation& a = proj.annotations[i];
@@ -84,6 +105,7 @@ void DrawPreviewAnnotations(Ui& ui, const D2D1_RECT_F& pr, const ClipEditProject
         const float sizePx = std::max(6.0f, static_cast<float>(std::clamp(a.size, 8, 200)) * scale);
         const float x1 = pr.left + static_cast<float>(a.x1) * W, y1 = pr.top + static_cast<float>(a.y1) * H;
         const float x2 = pr.left + static_cast<float>(a.x2) * W, y2 = pr.top + static_cast<float>(a.y2) * H;
+        if (a.type == AnnotationType::Blur) continue;
         switch (a.type) {
             case AnnotationType::Text: {
                 const std::wstring text = Utf8ToWide(a.text);
@@ -199,11 +221,13 @@ void App::OpenEditor(const std::wstring& videoPath) {
         editorProject_.trimStartSec = 0.0;
         editorProject_.trimEndSec = dur;
     }
+    editorProject_.speed = std::clamp(editorProject_.speed, 0.25, 4.0);
+    editorProject_.aspect = std::clamp(editorProject_.aspect, 0, 3);
     for (auto& a : editorProject_.annotations) a.size = std::clamp(a.size, 8, 200);
 
     editorTrimStartText_ = FormatStrW(L"%.2f", editorProject_.trimStartSec);
     editorTrimEndText_ = FormatStrW(L"%.2f", editorProject_.trimEndSec);
-    editorPlayheadSec_ = editorProject_.trimStartSec;
+    editorPlayheadSec_ = 0.0;  // output-timeline position relative to the trimmed clip
     editorSelected_ = -1;
     editorTool_ = -1;
     editorDragMode_ = 0;
@@ -217,6 +241,28 @@ void App::OpenEditor(const std::wstring& videoPath) {
         editorFrameBmpPath_.clear();
         thumbCache_.erase(old);
         DeleteFileW(old.c_str());
+    }
+    if (editorStripSource_ != videoPath || editorStripBmps_.empty()) {
+        for (const std::wstring& sp : editorStripBmps_) {
+            thumbCache_.erase(sp);
+            if (!sp.empty()) DeleteFileW(sp.c_str());
+        }
+        editorStripBmps_.clear();
+        editorStripSource_ = videoPath;
+        const std::wstring stripDir = JoinPath(DefaultDataDir(), L"cache\\editor");
+        EnsureDir(stripDir);
+        const int stripCount = 12;
+        for (int i = 0; i < stripCount; ++i) {
+            const double t = (i + 0.5) * dur / stripCount;
+            const std::wstring path = JoinPath(stripDir, FormatStrW(L"strip_%lu_%llu_%d.bmp", static_cast<unsigned long>(GetCurrentProcessId()),
+                                                                  static_cast<unsigned long long>(editorFrameSerial_++), i));
+            std::string serr;
+            if (MediaRemuxer::ExtractThumbnail(videoPath, path, 160, t, &serr)) editorStripBmps_.push_back(path);
+            else {
+                DeleteFileW(path.c_str());
+                editorStripBmps_.push_back(std::wstring());
+            }
+        }
     }
     editorProjectDirty_ = false;
     editorExportHandled_ = true;
@@ -237,7 +283,10 @@ void App::SaveEditorProject() {
 
 void App::EnsureEditorFrame() {
     if (editorSourcePath_.empty()) return;
-    const double t = std::clamp(editorPlayheadSec_, 0.0, std::max(0.0, editorDurationSec_ - 0.01));
+    const double outDur = std::max(0.0, editorProject_.OutputDurationSec());
+    const double ct = std::clamp(editorPlayheadSec_, 0.0, outDur);
+    const double speed = std::clamp(editorProject_.speed, 0.25, 4.0);
+    const double t = std::clamp(editorProject_.trimStartSec + ct * speed, 0.0, std::max(0.0, editorDurationSec_ - 0.01));
     if (editorFrameBmpSource_ == editorSourcePath_ && editorFrameBmpTime_ >= 0.0 && std::fabs(editorFrameBmpTime_ - t) < 0.03 && !editorFrameBmpPath_.empty()) return;
     const std::wstring dir = JoinPath(DefaultDataDir(), L"cache\\editor");
     EnsureDir(dir);
@@ -334,10 +383,8 @@ void App::DrawEditorPage(float x, float y, float w) {
         return;
     }
 
-    bool projectChanged = false;
     auto markDirty = [&]() {
         editorProjectDirty_ = true;
-        projectChanged = true;
     };
     auto commitEditorField = [&]() {
         const int ae = uiState_.activeEdit;
@@ -378,7 +425,7 @@ void App::DrawEditorPage(float x, float y, float w) {
         if (std::fabs(s - editorProject_.trimStartSec) > 1e-4 || std::fabs(e - editorProject_.trimEndSec) > 1e-4) {
             editorProject_.trimStartSec = s;
             editorProject_.trimEndSec = e;
-            editorPlayheadSec_ = std::clamp(editorPlayheadSec_, s, e);
+            editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
             markDirty();
         }
         editorTrimStartText_ = FormatStrW(L"%.2f", editorProject_.trimStartSec);
@@ -387,7 +434,7 @@ void App::DrawEditorPage(float x, float y, float w) {
     auto syncSelected = [&]() {
         if (editorSelected_ < 0 || editorSelected_ >= static_cast<int>(editorProject_.annotations.size())) return;
         ClipAnnotation& a = editorProject_.annotations[editorSelected_];
-        const double clipDur = std::max(0.05, editorProject_.trimEndSec - editorProject_.trimStartSec);
+        const double clipDur = std::max(0.05, editorProject_.OutputDurationSec());
         if (uiState_.activeEdit != 7801) {
             const std::string t = WideToUtf8(editorTextValue_);
             if (t != a.text) {
@@ -426,8 +473,10 @@ void App::DrawEditorPage(float x, float y, float w) {
         return;
     }
     {
-        std::wstring leftSub = FormatStrW(L"%dx%d · %.1f с · %d FPS · обрезка %.2f–%.2f с", editorWidth_, editorHeight_, dur,
-                                         editorFps_, editorProject_.trimStartSec, editorProject_.trimEndSec);
+        int subW = editorWidth_, subH = editorHeight_;
+        ClipCropGeometry(editorProject_.aspect, editorWidth_, editorHeight_, subW, subH);
+        std::wstring leftSub = FormatStrW(L"%dx%d → %dx%d · %.2f с · %.2f× · %d FPS", editorWidth_, editorHeight_, subW, subH,
+                                         std::max(0.0, editorProject_.OutputDurationSec()), std::clamp(editorProject_.speed, 0.25, 4.0), editorFps_);
         ui_->Text(x + 148, y + 10, w - 148 - 440, 22, editorSourceName_, 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
         ui_->Text(x + 148, y + 34, w - 148 - 440, 20, leftSub, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
     }
@@ -465,17 +514,31 @@ void App::DrawEditorPage(float x, float y, float w) {
     const float leftW = std::min(560.0f, std::max(340.0f, w * 0.58f));
     const float inspX = x + leftW + 16.0f;
     const float inspW = std::max(220.0f, w - leftW - 16.0f);
-    const float pw = leftW - 24.0f;
-    const float ph = pw * 9.0f / 16.0f;
-    const float px = x + 12.0f, py = y + 12.0f;
-    const float leftPanelH = ph + 172.0f;
+    const float contentX = x + 12.0f, contentW = leftW - 24.0f;
+    int outW = editorWidth_, outH = editorHeight_;
+    double cropNX = 0.0, cropNY = 0.0, cropNW = 1.0, cropNH = 1.0;
+    ClipCropGeometry(editorProject_.aspect, editorWidth_, editorHeight_, outW, outH, &cropNX, &cropNY, &cropNW, &cropNH);
+    const float dispAspect = (outW > 0 && outH > 0) ? static_cast<float>(outW) / static_cast<float>(outH) : 16.0f / 9.0f;
+    const float ph = std::min(300.0f, contentW / std::max(0.2f, dispAspect));
+    const float pw = ph * dispAspect;
+    const float px = contentX + (contentW - pw) * 0.5f, py = y + 12.0f;
+    const float timelineLabelY = py + ph + 10.0f;
+    const float trackTop = timelineLabelY + 26.0f;
+    const float trackH = 40.0f;
+    const float trimY = trackTop + trackH + 30.0f;
+    const float trimButtonsY = trimY + 64.0f;
+    const float optionsY = trimButtonsY + 46.0f;
+    const float leftPanelH = (optionsY + 62.0f) - y;
     editorPreviewRect_ = D2D1::RectF(px, py, px + pw, py + ph);
 
     loadSelectionFields();
     syncTrim();
     syncSelected();
-    const double clipDur = std::max(0.05, editorProject_.trimEndSec - editorProject_.trimStartSec);
-    auto clipTimeNow = [&]() { return std::clamp(editorPlayheadSec_ - editorProject_.trimStartSec, 0.0, clipDur); };
+    const double clipDur = std::max(0.05, editorProject_.OutputDurationSec());
+    auto clipTimeNow = [&]() { return std::clamp(editorPlayheadSec_, 0.0, clipDur); };
+    auto currentSourceTime = [&]() {
+        return std::clamp(editorProject_.trimStartSec + clipTimeNow() * std::clamp(editorProject_.speed, 0.25, 4.0), 0.0, dur);
+    };
 
     // ----- Left: preview panel ----------------------------------------------------------------
     ui_->Panel(x, y, leftW, leftPanelH, kPanel, kBorder, 12.0f);
@@ -511,6 +574,8 @@ void App::DrawEditorPage(float x, float y, float w) {
                     a.text = std::to_string(count + 1);
                 } else if (t == AnnotationType::Arrow) {
                     a.size = 40;
+                } else if (t == AnnotationType::Blur) {
+                    a.size = 28;
                 } else {
                     a.size = 36;
                 }
@@ -556,8 +621,8 @@ void App::DrawEditorPage(float x, float y, float w) {
                     editorSelected_ = -1;
                     editorFieldsLoadedFor_ = -2;
                     editorDragIndex_ = -1;
-                    editorDragMode_ = 3;
-                    editorPlayheadSec_ = editorProject_.trimStartSec + nx * clipDur;
+                    editorDragMode_ = 6;  // scrubbing started in the preview (maps across the trimmed clip)
+                    editorPlayheadSec_ = nx * clipDur;
                 }
                 RequestRedraw();
             }
@@ -590,6 +655,9 @@ void App::DrawEditorPage(float x, float y, float w) {
                     markDirty();
                     RequestRedraw();
                 }
+            } else if (editorDragMode_ == 6) {
+                editorPlayheadSec_ = nx * clipDur;
+                RequestRedraw();
             }
         }
         if (!input_.down && (editorDragMode_ == 1 || editorDragMode_ == 2)) {
@@ -614,75 +682,200 @@ void App::DrawEditorPage(float x, float y, float w) {
             editorDragMode_ = 0;
             RequestRedraw();
         }
-        if (editorDragMode_ == 3 && !input_.down) editorDragMode_ = 0;
+        if (editorDragMode_ == 6 && !input_.down) editorDragMode_ = 0;
     }
 
     EnsureEditorFrame();
     ui_->FillRect(px, py, pw, ph, Rgb(8, 10, 14), 6.0f);
-    if (ID2D1Bitmap* bmp = ThumbBitmap(editorFrameBmpPath_)) ui_->DrawImage(bmp, px, py, pw, ph);
-    else ui_->Text(px + 12, py + ph * 0.5f - 12, pw - 24, 24, L"Кадр предпросмотра недоступен", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted,
-                   DWRITE_TEXT_ALIGNMENT_CENTER, false, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if (ID2D1Bitmap* bmp = ThumbBitmap(editorFrameBmpPath_)) {
+        ui_->DrawImageRect(bmp, static_cast<float>(cropNX), static_cast<float>(cropNY), static_cast<float>(cropNW), static_cast<float>(cropNH), px, py, pw, ph);
+    } else {
+        ui_->Text(px + 12, py + ph * 0.5f - 12, pw - 24, 24, L"Кадр предпросмотра недоступен", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted,
+                  DWRITE_TEXT_ALIGNMENT_CENTER, false, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
     ui_->StrokeRect(px, py, pw, ph, kBorderLight, 6.0f, 1.0f);
     ui_->PushClip(px, py, pw, ph);
     DrawPreviewAnnotations(*ui_, editorPreviewRect_, editorProject_, clipTimeNow(), editorSelected_);
     ui_->PopClip();
 
-    // Timeline.
+    // Timeline: filmstrip of the source with a blue trim-range band and two draggable handles.
     {
-        const float labelY = py + ph + 10.0f;
+        const float labelY = timelineLabelY;
         const double ct = clipTimeNow();
-        ui_->Text(px, labelY, pw * 0.45f, 20, L"Позиция в клипе (клик или перетаскивание)", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
-        ui_->Text(px + pw * 0.5f, labelY, pw * 0.5f, 20, FormatStrW(L"%.2f / %.2f с", ct, clipDur), 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText,
+        ui_->Text(contentX, labelY, contentW * 0.5f, 20, L"Позиция в клипе (клик по шкале или перетаскивание)", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
+        ui_->Text(contentX + contentW * 0.5f, labelY, contentW * 0.5f, 20, FormatStrW(L"%.2f / %.2f с", ct, clipDur), 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText,
                   DWRITE_TEXT_ALIGNMENT_TRAILING);
-        const float trackY = labelY + 30.0f;
-        const float trackX = px + 6.0f, trackW = pw - 12.0f;
-        auto setPlayheadFromX = [&](float mx) {
-            const float t = std::clamp((mx - trackX) / std::max(1.0f, trackW), 0.0f, 1.0f);
-            editorPlayheadSec_ = editorProject_.trimStartSec + static_cast<double>(t) * clipDur;
+        const float trackX = contentX, trackW = contentW;
+        const double speedNow = std::clamp(editorProject_.speed, 0.25, 4.0);
+        const float selX0 = trackX + static_cast<float>(editorProject_.trimStartSec / dur) * trackW;
+        const float selX1 = trackX + static_cast<float>(editorProject_.trimEndSec / dur) * trackW;
+        auto trimFromX = [&](bool left, float mx) {
+            if (!(uiState_.activeEdit == 7805 || uiState_.activeEdit == 7806)) {
+                const double t = std::clamp(static_cast<double>((mx - trackX) / std::max(1.0f, trackW)), 0.0, 1.0) * dur;
+                if (left) {
+                    const double ns = std::clamp(t, 0.0, editorProject_.trimEndSec - 0.10);
+                    if (std::fabs(ns - editorProject_.trimStartSec) > 1e-4) {
+                        editorProject_.trimStartSec = ns;
+                        editorTrimStartText_ = FormatStrW(L"%.2f", ns);
+                        editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
+                        markDirty();
+                    }
+                } else {
+                    const double ne = std::clamp(t, editorProject_.trimStartSec + 0.10, dur);
+                    if (std::fabs(ne - editorProject_.trimEndSec) > 1e-4) {
+                        editorProject_.trimEndSec = ne;
+                        editorTrimEndText_ = FormatStrW(L"%.2f", ne);
+                        editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
+                        markDirty();
+                    }
+                }
+            }
             RequestRedraw();
         };
-        if (input_.clicked && ui_->Hover(px, trackY - 14.0f, pw, 28.0f)) {
-            ui_->SetConsumeClick();
-            editorDragMode_ = 3;
-            setPlayheadFromX(input_.mx);
-        } else if (editorDragMode_ == 3 && input_.down) {
-            setPlayheadFromX(input_.mx);
+        auto scrubFromX = [&](float mx) {
+            const double srcT = std::clamp(static_cast<double>((mx - trackX) / std::max(1.0f, trackW)), 0.0, 1.0) * dur;
+            editorPlayheadSec_ = std::clamp((srcT - editorProject_.trimStartSec) / speedNow, 0.0, clipDur);
+            RequestRedraw();
+        };
+        const bool inTrackZone = ui_->Hover(trackX, trackTop - 8.0f, trackW, trackH + 16.0f);
+        if (input_.clicked && inTrackZone) {
+            const float mx = input_.mx;
+            const float d0 = std::fabs(mx - selX0), d1 = std::fabs(mx - selX1);
+            if (d0 <= 11.0f || d1 <= 11.0f) {
+                ui_->SetConsumeClick();
+                commitEditorField();
+                syncTrim();
+                editorDragMode_ = (d0 <= d1) ? 4 : 5;
+                trimFromX(editorDragMode_ == 4, mx);
+            } else {
+                ui_->SetConsumeClick();
+                commitEditorField();
+                syncTrim();
+                editorDragMode_ = 3;
+                scrubFromX(mx);
+            }
+        } else if ((editorDragMode_ == 3 || editorDragMode_ == 4 || editorDragMode_ == 5) && input_.down) {
+            if (editorDragMode_ == 3) scrubFromX(input_.mx);
+            else trimFromX(editorDragMode_ == 4, input_.mx);
         }
-        ui_->FillRect(trackX, trackY - 2.0f, trackW, 4.0f, kTrack, 2.0f);
-        const float t = static_cast<float>(ct / clipDur);
-        ui_->FillRect(trackX, trackY - 2.0f, trackW * t, 4.0f, kAccent, 2.0f);
-        ui_->Dot(trackX + trackW * t, trackY, 7.0f, Rgb(245, 247, 250));
-        const float trimY = trackY + 26.0f;
-        ui_->Edit(7805, px, trimY, 105, L"Обрезка: начало, с", editorTrimStartText_, L"0");
-        ui_->Edit(7806, px + 113, trimY, 105, L"Обрезка: конец, с", editorTrimEndText_, L"0");
-        ui_->Text(px + 230, trimY + 22, pw - 232, 34, FormatStrW(L"Длительность после обрезки: %.2f с", clipDur), 11.5f,
-                  DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        const float by = trimY + 64.0f;
-        const float bw = (pw - 8.0f) * 0.5f;
-        if (ui_->Button(7706, px, by, bw, 32, L"Начало здесь", ButtonStyle::Secondary)) {
+        if (!input_.down && (editorDragMode_ == 3 || editorDragMode_ == 4 || editorDragMode_ == 5)) {
+            if (editorDragMode_ == 4 || editorDragMode_ == 5) SaveEditorProject();
+            editorDragMode_ = 0;
+            RequestRedraw();
+        }
+
+        // Filmstrip thumbnails across the whole source duration.
+        ui_->PushClip(trackX, trackTop, trackW, trackH);
+        ui_->FillRect(trackX, trackTop, trackW, trackH, Rgb(10, 12, 18), 0.0f);
+        const float tileH = trackH - 8.0f;
+        const float srcAspect = (editorWidth_ > 0 && editorHeight_ > 0) ? static_cast<float>(editorWidth_) / static_cast<float>(editorHeight_) : 16.0f / 9.0f;
+        const float tileW = std::max(28.0f, tileH * srcAspect);
+        const int tiles = std::max(1, static_cast<int>(std::ceil(trackW / tileW)));
+        const int stripCount = static_cast<int>(editorStripBmps_.size());
+        for (int ti = 0; ti < tiles; ++ti) {
+            const float tx = trackX + static_cast<float>(ti) * tileW;
+            const float tw = std::min(tileW, trackX + trackW - tx);
+            if (tw <= 0.5f) break;
+            ID2D1Bitmap* bmp = nullptr;
+            if (stripCount > 0) {
+                const int si = std::clamp(ti * stripCount / tiles, 0, stripCount - 1);
+                if (!editorStripBmps_[si].empty()) bmp = ThumbBitmap(editorStripBmps_[si]);
+            }
+            if (bmp) ui_->DrawImageRect(bmp, 0.0f, 0.0f, 1.0f, 1.0f, tx, trackTop + 4.0f, tw, tileH);
+            else ui_->FillRect(tx, trackTop + 4.0f, tw, tileH, kPanelAlt, 0.0f);
+        }
+        ui_->PopClip();
+        // Dim the parts outside [start, end].
+        if (selX0 > trackX) ui_->FillRect(trackX, trackTop, selX0 - trackX, trackH, Rgba(8, 10, 14, 165));
+        if (selX1 < trackX + trackW) ui_->FillRect(selX1, trackTop, trackX + trackW - selX1, trackH, Rgba(8, 10, 14, 165));
+        const float bandW = std::max(2.0f, selX1 - selX0);
+        ui_->FillRect(selX0, trackTop, bandW, trackH, Rgba(59, 130, 246, 48));
+        ui_->StrokeRect(selX0 - 1.0f, trackTop - 1.0f, bandW + 2.0f, trackH + 2.0f, kAccent, 4.0f, 2.0f);
+        ui_->StrokeRect(trackX, trackTop, trackW, trackH, kBorderLight, 5.0f, 1.0f);
+        // Current playhead inside the selected range.
+        const float playX = std::clamp(trackX + static_cast<float>((editorProject_.trimStartSec + ct * speedNow) / dur) * trackW, trackX + 1.0f,
+                                       trackX + trackW - 1.0f);
+        ui_->Line(playX, trackTop + 3.0f, playX, trackTop + trackH - 3.0f, Rgb(245, 247, 250), 2.0f);
+        // Handles.
+        auto drawHandle = [&](float hx, bool active) {
+            ui_->FillRect(hx - 6.0f, trackTop - 5.0f, 12.0f, trackH + 10.0f, active ? kAccentHover : kAccent, 4.0f);
+            ui_->FillRect(hx - 1.5f, trackTop + 7.0f, 3.0f, trackH - 14.0f, Rgb(255, 255, 255), 1.5f);
+        };
+        const bool hoverLeft = inTrackZone && std::fabs(input_.mx - selX0) <= 11.0f && (std::fabs(input_.mx - selX0) <= std::fabs(input_.mx - selX1) || std::fabs(input_.mx - selX1) > 11.0f);
+        const bool hoverRight = inTrackZone && std::fabs(input_.mx - selX1) <= 11.0f && !hoverLeft;
+        drawHandle(selX0, editorDragMode_ == 4 || hoverLeft);
+        drawHandle(selX1, editorDragMode_ == 5 || hoverRight);
+        // Timestamps under the handles (same style as desktop editors).
+        auto fmtTime = [](double sec) {
+            if (sec < 0.0) sec = 0.0;
+            const int minutes = static_cast<int>(sec) / 60;
+            const double secs = sec - minutes * 60.0;
+            return FormatStrW(L"%02d:%05.2f", minutes, secs);
+        };
+        const float tsW = 92.0f;
+        const float tsY = trackTop + trackH + 4.0f;
+        const float stX = std::clamp(selX0 - 8.0f, contentX, contentX + contentW - tsW);
+        const float enX = std::clamp(selX1 - tsW + 8.0f, contentX, contentX + contentW - tsW);
+        ui_->Text(stX, tsY, tsW, 18, fmtTime(editorProject_.trimStartSec), 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kAccentHover);
+        ui_->Text(enX, tsY, tsW, 18, fmtTime(editorProject_.trimEndSec), 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kAccentHover, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+        // Exact trim fields and quick buttons (synced with the handles).
+        ui_->Edit(7805, contentX, trimY, 105, L"Обрезка: начало, с", editorTrimStartText_, L"0");
+        ui_->Edit(7806, contentX + 113, trimY, 105, L"Обрезка: конец, с", editorTrimEndText_, L"0");
+        ui_->Text(contentX + 230, trimY + 22, contentW - 232, 34,
+                  FormatStrW(L"Длительность после обработки: %.2f с (%.2f×)", clipDur, speedNow), 11.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        const float bw = (contentW - 8.0f) * 0.5f;
+        if (ui_->Button(7706, contentX, trimButtonsY, bw, 32, L"Начало здесь", ButtonStyle::Secondary)) {
             commitEditorField();
             syncTrim();
-            const double newStart = std::clamp(editorPlayheadSec_, 0.0, dur - 0.05);
+            const double newStart = std::clamp(currentSourceTime(), 0.0, dur - 0.05);
             if (newStart < editorProject_.trimEndSec - 0.05) {
                 editorProject_.trimStartSec = newStart;
                 editorTrimStartText_ = FormatStrW(L"%.2f", newStart);
+                editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
                 markDirty();
             }
         }
-        if (ui_->Button(7707, px + bw + 8.0f, by, bw, 32, L"Конец здесь", ButtonStyle::Secondary)) {
+        if (ui_->Button(7707, contentX + bw + 8.0f, trimButtonsY, bw, 32, L"Конец здесь", ButtonStyle::Secondary)) {
             commitEditorField();
             syncTrim();
-            const double newEnd = std::clamp(editorPlayheadSec_, editorProject_.trimStartSec + 0.05, dur);
+            const double newEnd = std::clamp(currentSourceTime(), editorProject_.trimStartSec + 0.05, dur);
             if (newEnd > editorProject_.trimStartSec + 0.05) {
                 editorProject_.trimEndSec = newEnd;
                 editorTrimEndText_ = FormatStrW(L"%.2f", newEnd);
+                editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
                 markDirty();
             }
+        }
+        // Speed and output framing.
+        const float optW = (contentW - 10.0f) * 0.5f;
+        const std::vector<std::wstring> speedOpts = {L"0.25×", L"0.5×", L"0.75×", L"1×", L"1.25×", L"1.5×", L"2×", L"3×", L"4×"};
+        int speedIdx = 3;
+        for (int i = 0; i < 9; ++i) if (std::fabs(kEditorSpeeds[i] - editorProject_.speed) < 0.02) speedIdx = i;
+        const int newSpeedIdx = ui_->Combo(7820, contentX, optionsY, optW, L"Скорость", speedOpts, speedIdx);
+        if (newSpeedIdx != speedIdx && newSpeedIdx >= 0 && newSpeedIdx < 9) {
+            commitEditorField();
+            syncSelected();
+            editorProject_.speed = kEditorSpeeds[newSpeedIdx];
+            editorPlayheadSec_ = std::clamp(editorPlayheadSec_, 0.0, editorProject_.OutputDurationSec());
+            markDirty();
+            RequestRedraw();
+        }
+        const std::vector<std::wstring> aspectOpts = {L"Исходный", L"9:16 вертикальный", L"1:1 квадрат", L"4:5 вертикальный"};
+        const int aspectIdx = std::clamp(editorProject_.aspect, 0, 3);
+        const int newAspectIdx = ui_->Combo(7821, contentX + optW + 10.0f, optionsY, optW, L"Формат кадра", aspectOpts, aspectIdx);
+        if (newAspectIdx != aspectIdx && newAspectIdx >= 0 && newAspectIdx < 4) {
+            commitEditorField();
+            syncSelected();
+            editorProject_.aspect = newAspectIdx;
+            markDirty();
+            RequestRedraw();
         }
     }
 
     // ----- Right: inspector --------------------------------------------------------------------
-    const float inspH = 560.0f;
+    const float inspH = 600.0f;
     ui_->Panel(inspX, y, inspW, inspH, kPanel, kBorder, 12.0f);
     {
         const float ix = inspX + 16.0f, iw = inspW - 32.0f;
@@ -692,7 +885,7 @@ void App::DrawEditorPage(float x, float y, float w) {
         ui_->Text(ix, iy, iw, 18, L"Инструмент", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary);
         iy += 22.0f;
         const float tbw = (iw - 8.0f) * 0.5f;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             const float bx = ix + (i % 2) * (tbw + 8.0f);
             const float by = iy + (i / 2) * 34.0f;
             const bool active = editorTool_ == kTools[i].tool;
@@ -702,7 +895,7 @@ void App::DrawEditorPage(float x, float y, float w) {
                 editorDragMode_ = 0;
             }
         }
-        iy += 3 * 34.0f + 4.0f;
+        iy += 4 * 34.0f + 4.0f;
         ui_->Text(ix, iy, iw, 52,
                   L"Выберите инструмент и кликните или протяните по кадру. В режиме «Выбор» аннотации перетаскиваются, а клик по пустому месту перематывает клип.",
                   11.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextMuted, DWRITE_TEXT_ALIGNMENT_LEADING, true);
@@ -741,7 +934,7 @@ void App::DrawEditorPage(float x, float y, float w) {
                 ui_->Edit(7801, ix, iy, iw, L"Текст / подпись", editorTextValue_, L"текст");
                 iy += 58.0f;
             }
-            const int newSize = ui_->Stepper(7810, ix, iy + 3.0f, iw, L"Размер", a.size, 8, 120, 4, L" px");
+            const int newSize = ui_->Stepper(7810, ix, iy + 3.0f, iw, a.type == AnnotationType::Blur ? L"Размер блока" : L"Размер", a.size, 8, 120, 4, L" px");
             if (newSize != a.size) {
                 a.size = newSize;
                 markDirty();
@@ -784,7 +977,7 @@ void App::DrawEditorPage(float x, float y, float w) {
     }
 
     Track(y + std::max(leftPanelH, inspH));
-    if (projectChanged && editorProjectDirty_ && !input_.down) SaveEditorProject();
+    if (editorProjectDirty_ && !input_.down) SaveEditorProject();
 }
 
 }  // namespace sr::ui

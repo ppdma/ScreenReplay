@@ -148,6 +148,15 @@ void Ui::DrawImage(ID2D1Bitmap* bmp, float x, float y, float w, float h) {
     if (bmp) rt_->DrawBitmap(bmp, D2D1::RectF(x, y, x + w, y + h), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
+void Ui::DrawImageRect(ID2D1Bitmap* bmp, float sx, float sy, float sw, float sh, float dx, float dy, float dw, float dh) {
+    if (!bmp) return;
+    const D2D1_SIZE_F sz = bmp->GetSize();
+    if (sz.width <= 0 || sz.height <= 0) return;
+    const D2D1_RECT_F src = D2D1::RectF(sx * sz.width, sy * sz.height, (sx + sw) * sz.width, (sy + sh) * sz.height);
+    const D2D1_RECT_F dst = D2D1::RectF(dx, dy, dx + dw, dy + dh);
+    rt_->DrawBitmap(bmp, &dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
+}
+
 bool Ui::TakeClick(float x, float y, float w, float h) {
     if (!in_.clicked || clickHandled_ || blockClicks_) return false;
     if (!Hover(x, y, w, h)) return false;

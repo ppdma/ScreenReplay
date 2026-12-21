@@ -500,6 +500,14 @@ int CmdEdit(const Args& a, int argc, char** argv, int argStart) {
     }
     if (a.Has("start")) proj.trimStartSec = std::atof(a.Get("start").c_str());
     if (a.Has("end")) proj.trimEndSec = std::atof(a.Get("end").c_str());
+    if (a.Has("speed")) proj.speed = std::atof(a.Get("speed").c_str());
+    if (a.Has("aspect")) {
+        const std::string asp = ToLowerAscii(a.Get("aspect"));
+        if (asp == "9:16" || asp == "vertical") proj.aspect = 1;
+        else if (asp == "1:1" || asp == "square") proj.aspect = 2;
+        else if (asp == "4:5") proj.aspect = 3;
+        else proj.aspect = 0;
+    }
     if (a.Has("demo") && a.Get("demo") != "0") {
         if (!haveProject) {
             ClipAnnotation t;
@@ -517,6 +525,9 @@ int CmdEdit(const Args& a, int argc, char** argv, int argStart) {
             ClipAnnotation m;
             m.type = AnnotationType::Marker; m.startSec = 0.2; m.endSec = 0.0; m.x1 = 0.2; m.y1 = 0.75; m.text = "1"; m.color = 0xF59E0B; m.size = 44;
             proj.annotations.push_back(m);
+            ClipAnnotation bl;
+            bl.type = AnnotationType::Blur; bl.startSec = 0.2; bl.endSec = 0.0; bl.x1 = 0.68; bl.y1 = 0.55; bl.x2 = 0.95; bl.y2 = 0.9; bl.size = 28;
+            proj.annotations.push_back(bl);
         }
     }
     req.project = proj;
@@ -577,7 +588,7 @@ void PrintUsage() {
         "                 [--save-window N] [--multi-save N] [--storage auto|ram|disk] [--save-dir DIR] [--no-organize]\n"
         "  sr_cli replay [--warmup S] [--window S] [--duration S] [--storage auto|ram|disk]\n"
         "  sr_cli probe <file>\n"
-        "  sr_cli edit <input> <output> [--start S] [--end S] [--project FILE] [--demo] [--codec h264|hevc] [--bitrate Mbps]\n"
+        "  sr_cli edit <input> <output> [--start S] [--end S] [--speed X] [--aspect source|9:16|1:1|4:5] [--project FILE] [--demo] [--codec h264|hevc] [--bitrate Mbps]\n"
         "  sr_cli update-check [--portable 0|1] [--current X.Y.Z] [--out DIR]\n");
 }
 

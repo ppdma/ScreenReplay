@@ -69,6 +69,8 @@ public:
     void PopClip();
     bool Hover(float x, float y, float w, float h) const;
     void DrawImage(ID2D1Bitmap* bmp, float x, float y, float w, float h);
+    // Draws a normalized sub-rectangle (sx,sy,sw,sh in 0..1) of the bitmap scaled into the destination rectangle.
+    void DrawImageRect(ID2D1Bitmap* bmp, float sx, float sy, float sw, float sh, float dx, float dy, float dw, float dh);
     // Raw clickable region (returns true once per click and marks the click as handled).
     bool ClickRect(float x, float y, float w, float h) { return TakeClick(x, y, w, h); }
 

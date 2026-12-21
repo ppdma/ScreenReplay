@@ -461,7 +461,7 @@ void App::DrawHotkeysPage(float x, float y, float w) {
     }
 
     {
-        const float ph = hkWarn.empty() ? 142.0f : 198.0f;
+        const float ph = hkWarn.empty() ? 142.0f : 244.0f;
         ui_->Panel(x, y, w, ph, kPanel, kBorder, 12.0f);
         ui_->Text(x + 20, y + 12, inner, 20, L"Проверка конфликтов", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kText);
         ui_->Text(x + 20, y + 40, inner, 74,
@@ -470,9 +470,35 @@ void App::DrawHotkeysPage(float x, float y, float w) {
                   L"Для обычных клавиш (A–Z, цифры) обязателен модификатор; функциональные клавиши F1–F12 можно назначать отдельно.",
                   11.5f, DWRITE_FONT_WEIGHT_NORMAL, kTextSecondary, DWRITE_TEXT_ALIGNMENT_LEADING, true);
         if (!hkWarn.empty()) {
-            ui_->Text(x + 20, y + 122, inner, 66,
-                      L"Сейчас не работают (заняты другими программами): " + hkWarn + L". Переназначьте эти комбинации — остальные уже работают.",
+            ui_->Text(x + 20, y + 122, inner, 68,
+                      L"Сейчас не работают (заняты другими программами): " + hkWarn + L". Переназначьте их вручную или нажмите кнопку ниже — свободные комбинации будут подобраны автоматически.",
                       12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, kWarning, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            if (ui_->Button(7360, x + 20, y + 198, 340, 34, L"Подобрать свободные комбинации", ButtonStyle::Primary)) {
+                auto bs = HotkeyBindings(s_);
+                static const wchar_t* kCandidates[] = {
+                    L"Ctrl+Alt+F9", L"Ctrl+Alt+F10", L"Ctrl+Alt+F8", L"Ctrl+Alt+F7", L"Ctrl+Alt+F6", L"Ctrl+Alt+F12",
+                    L"Ctrl+Shift+F9", L"Ctrl+Shift+F10", L"Ctrl+Shift+F8", L"Ctrl+Shift+F7", L"Ctrl+Shift+F6", L"Ctrl+Shift+F12",
+                    L"Alt+Shift+F9", L"Alt+Shift+F10", L"Alt+Shift+F8", L"Alt+Shift+F7", L"Alt+Shift+F6", L"Alt+Shift+F12",
+                };
+                std::set<std::string> used;
+                for (const auto& b : bs) if (!b.combo.empty()) used.insert(NormalizeHotkey(b.combo));
+                for (size_t i = 0; i < bs.size() && i < 6; ++i) {
+                    auto& b = bs[i];
+                    if (b.combo.empty()) continue;
+                    std::string e;
+                    if (core_.Hotkeys().Validate(b.combo, static_cast<int>(i) + 1, &e)) continue;  // already registered or free
+                    for (const wchar_t* candW : kCandidates) {
+                        const std::string cand = NormalizeHotkey(WideToUtf8(candW));
+                        if (used.count(cand) != 0) continue;
+                        if (core_.Hotkeys().Validate(cand, 1000 + static_cast<int>(i), &e)) {
+                            *b.target = cand;
+                            used.insert(cand);
+                            break;
+                        }
+                    }
+                }
+                ApplyCurrentSettings();
+            }
         }
         y += ph + 16.0f;
     }

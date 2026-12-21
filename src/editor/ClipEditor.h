@@ -12,7 +12,11 @@
 
 namespace sr {
 
-enum class AnnotationType { Text = 0, Arrow, Rect, Ellipse, Marker };
+enum class AnnotationType { Text = 0, Arrow, Rect, Ellipse, Marker, Blur };
+
+// Output framing for the exported clip. Crop is centered in the source frame; output resolution is
+// derived from the source height (no upscaling), e.g. 1920x1080 -> 608x1080 for 9:16.
+enum class ClipAspect { Source = 0, Vertical9x16 = 1, Square1x1 = 2, Vertical4x5 = 3 };
 
 struct ClipAnnotation {
     AnnotationType type = AnnotationType::Text;
@@ -24,16 +28,23 @@ struct ClipAnnotation {
     double x2 = 0.3, y2 = 0.2;
     std::string text;           // UTF-8
     uint32_t color = 0xE53935;  // 0xRRGGBB
-    int size = 36;              // pixels at 1080p (font size / shape scale)
+    int size = 36;              // pixels at 1080p (font size / shape scale; for Blur — pixelation block size)
 };
 
 struct ClipEditProject {
     double trimStartSec = 0.0;
-    double trimEndSec = 0.0;  // 0 = until the end
+    double trimEndSec = 0.0;    // 0 = until the end
+    double speed = 1.0;         // 0.25..4.0; output duration = (trimEnd - trimStart) / speed (varispeed audio)
+    int aspect = 0;             // ClipAspect
     std::vector<ClipAnnotation> annotations;
 
-    bool IsActive(const ClipAnnotation& a, double clipTimeSec) const;
+    bool IsActive(const ClipAnnotation& a, double clipTimeSec) const;  // clipTimeSec is on the output timeline
+    double OutputDurationSec() const;
 };
+
+// Computes output dimensions (even, no upscaling) and the normalized source crop rectangle for the requested aspect.
+void ClipCropGeometry(int aspect, int srcWidth, int srcHeight, int& outWidth, int& outHeight, double* normX = nullptr,
+                      double* normY = nullptr, double* normW = nullptr, double* normH = nullptr);
 
 const char* AnnotationTypeKey(AnnotationType t);
 std::wstring AnnotationTypeLabel(AnnotationType t);

@@ -47,6 +47,8 @@ TEST_CASE(editor_project_roundtrip_and_activity) {
     ClipEditProject p;
     p.trimStartSec = 1.25;
     p.trimEndSec = 4.5;
+    p.speed = 0.5;
+    p.aspect = static_cast<int>(ClipAspect::Vertical9x16);
     ClipAnnotation t;
     t.type = AnnotationType::Text;
     t.startSec = 0.5;
@@ -65,6 +67,9 @@ TEST_CASE(editor_project_roundtrip_and_activity) {
     CHECK(err.empty());
     CHECK_NEAR(q.trimStartSec, 1.25, 1e-6);
     CHECK_NEAR(q.trimEndSec, 4.5, 1e-6);
+    CHECK_NEAR(q.speed, 0.5, 1e-9);
+    CHECK_EQ(q.aspect, static_cast<int>(ClipAspect::Vertical9x16));
+    CHECK_NEAR(q.OutputDurationSec(), 6.5, 1e-6);
     CHECK_EQ(q.annotations.size(), static_cast<size_t>(2));
     CHECK(q.annotations[0].type == AnnotationType::Text);
     CHECK_EQ(q.annotations[0].text, std::string("Привет, мир"));
@@ -83,12 +88,33 @@ TEST_CASE(editor_project_roundtrip_and_activity) {
 
     // Corrupt JSON is rejected, invalid fields are clamped/defaulted.
     CHECK(!ClipProjectFromJson("{not json", q, &err));
-    CHECK(ClipProjectFromJson("{\"trimStartSec\":-5,\"trimEndSec\":2,\"annotations\":[{\"type\":\"rect\",\"x1\":5,\"size\":999,\"color\":-1}]}", q, &err));
+    CHECK(ClipProjectFromJson("{\"speed\":99,\"aspect\":42,\"trimStartSec\":-5,\"trimEndSec\":2,\"annotations\":[{\"type\":\"rect\",\"x1\":5,\"size\":999,\"color\":-1},{\"type\":\"blur\",\"x1\":0.1,\"y1\":0.2,\"x2\":0.5,\"y2\":0.6,\"size\":24}]}", q, &err));
     CHECK_NEAR(q.trimStartSec, 0.0, 1e-9);
-    CHECK_EQ(q.annotations.size(), static_cast<size_t>(1));
+    CHECK_NEAR(q.speed, 4.0, 1e-9);  // clamped to 0.25..4
+    CHECK_EQ(q.aspect, 3);           // clamped to 0..3
+    CHECK_EQ(q.annotations.size(), static_cast<size_t>(2));
+    CHECK(q.annotations[1].type == AnnotationType::Blur);
     CHECK_NEAR(q.annotations[0].x1, 1.0, 1e-9);
     CHECK_EQ(q.annotations[0].size, 200);
     CHECK_EQ(q.annotations[0].color, static_cast<uint32_t>(0xFFFFFF));
+
+    // Crop geometry: 1920x1080 -> 9:16 = 608x1080 centered; square = 1080x1080; 4:5 = 864x1080; source unchanged.
+    int cw = 0, ch = 0;
+    double nx = 0, ny = 0, nw = 0, nh = 0;
+    ClipCropGeometry(static_cast<int>(ClipAspect::Vertical9x16), 1920, 1080, cw, ch, &nx, &ny, &nw, &nh);
+    CHECK_EQ(cw, 608);
+    CHECK_EQ(ch, 1080);
+    CHECK_NEAR(nx, (1920.0 - 608.0) / 2.0 / 1920.0, 2e-3);
+    CHECK_NEAR(nw, 608.0 / 1920.0, 2e-3);
+    ClipCropGeometry(static_cast<int>(ClipAspect::Square1x1), 1920, 1080, cw, ch);
+    CHECK_EQ(cw, 1080);
+    CHECK_EQ(ch, 1080);
+    ClipCropGeometry(static_cast<int>(ClipAspect::Vertical4x5), 1920, 1080, cw, ch);
+    CHECK_EQ(cw, 864);
+    CHECK_EQ(ch, 1080);
+    ClipCropGeometry(static_cast<int>(ClipAspect::Source), 1280, 720, cw, ch);
+    CHECK_EQ(cw, 1280);
+    CHECK_EQ(ch, 720);
 
     // Save/load next to a (possibly non-existent) source path.
     EnsureDir(kEditorDir());
@@ -239,4 +265,118 @@ TEST_CASE(editor_export_exact_trim_annotations_and_audio) {
     const uint64_t sz = FileSizeBytes(frameBmp);
     CHECK(sz > 10000);
     DeleteFileW(frameBmp.c_str());
+}
+
+TEST_CASE(editor_blur_pixelation_rendering) {
+    const int W = 96, H = 96, stride = W * 4;
+    std::vector<uint8_t> frame(static_cast<size_t>(stride) * H);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            uint8_t* p = frame.data() + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4;
+            p[0] = static_cast<uint8_t>((x * 7 + y * 3) & 0xFF);
+            p[1] = static_cast<uint8_t>((x * 11 + y * 5) & 0xFF);
+            p[2] = static_cast<uint8_t>((x * 13 + y * 17) & 0xFF);
+            p[3] = 255;
+        }
+    }
+    const std::vector<uint8_t> original = frame;
+    ClipEditProject p;
+    ClipAnnotation bl;
+    bl.type = AnnotationType::Blur;
+    bl.startSec = 2.0;
+    bl.x1 = 0.0; bl.y1 = 0.0; bl.x2 = 1.0; bl.y2 = 1.0;
+    bl.size = 100;  // 100 px at 1080p -> 100 * 96/1080 = ~9 px blocks at 96p
+    p.annotations.push_back(bl);
+
+    // Not active yet: frame unchanged.
+    DrawAnnotationsBgra(frame.data(), W, H, stride, p, 1.0);
+    CHECK(frame == original);
+
+    // Active: every block becomes a solid average colour, so pixels inside one block are identical.
+    DrawAnnotationsBgra(frame.data(), W, H, stride, p, 2.5);
+    auto px = [&](int x, int y) { return frame.data() + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4; };
+    const uint8_t *p00 = px(0, 0), *p11 = px(4, 4), *p88 = px(8, 8);
+    CHECK(p00[0] == p11[0] && p00[1] == p11[1] && p00[2] == p11[2]);  // inside first ~9x9 block
+    CHECK(p00[0] == p88[0] && p00[1] == p88[1] && p00[2] == p88[2]);
+    size_t changed = 0;
+    for (size_t i = 0; i < frame.size(); i += 4) {
+        if (frame[i] != original[i] || frame[i + 1] != original[i + 1] || frame[i + 2] != original[i + 2]) ++changed;
+    }
+    CHECK(changed > 1000);
+
+    // Hit-testing covers the blur rectangle (mapped to the BoxPx branch like Rect).
+    CHECK(AnnotationContainsPoint(bl, 0.5, 0.5, 16.0 / 9.0));
+    CHECK(!AnnotationContainsPoint(bl, 1.5, 0.5, 16.0 / 9.0));
+}
+
+TEST_CASE(editor_export_speed_crop_blur_and_audio) {
+    const std::wstring ff = FindFfmpeg();
+    const NvencInfo nv = NvEncoder::Probe();
+    if (ff.empty() || !nv.available || !nv.h264) {
+        std::printf("  (ffmpeg CLI or NVENC H.264 unavailable, skipping clip export v2 test)\n");
+        return;
+    }
+    EnsureDir(kEditorDir());
+    const std::wstring src = JoinPath(kEditorDir(), L"export_v2_src.mp4");
+    const std::wstring out = JoinPath(kEditorDir(), L"export_v2_out.mp4");
+    DeleteFileW(src.c_str());
+    DeleteFileW(out.c_str());
+    CHECK(MakeEditorTestVideo(src, 2.5));
+    MediaRemuxer::MediaInfo srcInfo;
+    CHECK(MediaRemuxer::Probe(src, srcInfo));
+
+    ClipEditProject p;
+    p.trimStartSec = 0.0;
+    p.trimEndSec = 1.0;
+    p.speed = 0.5;                                             // 1 s of source -> 2 s output, varispeed audio
+    p.aspect = static_cast<int>(ClipAspect::Vertical9x16);     // 640x360 -> 202x360
+    ClipAnnotation bl;
+    bl.type = AnnotationType::Blur; bl.x1 = 0.15; bl.y1 = 0.15; bl.x2 = 0.6; bl.y2 = 0.55; bl.size = 24;
+    p.annotations.push_back(bl);
+
+    ClipExportRequest req;
+    req.inputPath = src;
+    req.outputPath = out;
+    req.project = p;
+    req.codec = VideoCodec::H264;
+    req.bitrateMbps = 8;
+    req.preset = "P3";
+
+    ClipExportProgress progress;
+    std::wstring err;
+    CHECK(ExportClip(req, progress, &err));
+    if (!err.empty()) std::printf("  export error: %s\n", WideToUtf8(err).c_str());
+    CHECK(FileExists(out));
+    CHECK_EQ(progress.percent.load(), 100);
+
+    MediaRemuxer::MediaInfo info;
+    std::string merr;
+    CHECK(MediaRemuxer::Probe(out, info, &merr));
+    CHECK_EQ(info.width, 202);
+    CHECK_EQ(info.height, 360);
+    CHECK_NEAR(info.fps, 30.0, 0.2);
+    CHECK_NEAR(info.durationSec, 2.0, 0.15);  // audio + AAC padding; video is 60 frames = 2.0 s
+    CHECK_EQ(info.audioTracks, 1);
+    CHECK(info.videoCodec == "h264");
+
+    const std::wstring frameBmp = JoinPath(kEditorDir(), L"export_v2_frame.bmp");
+    DeleteFileW(frameBmp.c_str());
+    CHECK(MediaRemuxer::ExtractThumbnail(out, frameBmp, 360, 1.0, &merr));
+    CHECK(FileExists(frameBmp));
+    DeleteFileW(frameBmp.c_str());
+
+    // Invalid speed/aspect in the request must be clamped rather than crash/fail.
+    req.project.speed = 0.01;
+    req.project.aspect = 99;
+    req.project.trimEndSec = 0.5;
+    const std::wstring out2 = JoinPath(kEditorDir(), L"export_v2_out2.mp4");
+    DeleteFileW(out2.c_str());
+    req.outputPath = out2;
+    req.fpsOverride = 30;
+    CHECK(ExportClip(req, progress, &err));
+    MediaRemuxer::MediaInfo info2;
+    CHECK(MediaRemuxer::Probe(out2, info2, &merr));
+    CHECK_EQ(info2.height, 360);  // source 4:5? aspect clamped to 3 (4:5) -> 288x360 for 640x360
+    CHECK_EQ(info2.width, 288);
+    CHECK_NEAR(info2.durationSec, 2.0, 0.2);  // 0.5 s source at 0.25x = 2 s
 }

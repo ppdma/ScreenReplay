@@ -35,6 +35,11 @@ App::~App() {
         if (editorJob_->thread.joinable()) editorJob_->thread.join();
         editorJob_.reset();
     }
+    for (const std::wstring& p : editorStripBmps_) {
+        thumbCache_.erase(p);
+        if (!p.empty()) DeleteFileW(p.c_str());
+    }
+    editorStripBmps_.clear();
 }
 
 LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {

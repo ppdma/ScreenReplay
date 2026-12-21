@@ -228,12 +228,75 @@ struct AudioTrackDecoder {
     int64_t outSamples = 0;
     double timeBase = 1.0;
     double lastEndSec = 0.0;
+    double speed = 1.0;
+    std::vector<float> pcm;   // pending 48 kHz stereo float frames (only when speed != 1)
+    double srcPos = 0.0;      // next source frame position in pcm
 
     ~AudioTrackDecoder() {
         if (swr) swr_free(&swr);
         if (dec) avcodec_free_context(&dec);
     }
 };
+
+void FeedAac(AudioTrackDecoder& t, const float* data, int frames) {
+    if (frames <= 0) return;
+    const int64_t startPtsUs = t.outSamples * 1000000LL / 48000;
+    t.enc->EncodeInterleaved(data, frames, startPtsUs, [&t](Packet&& p) { t.packets.push_back(std::move(p)); });
+    t.outSamples += frames;
+}
+
+// Varispeed resampling (linear interpolation): output frame k corresponds to source position k * speed,
+// so speed=0.5 doubles the duration and lowers the pitch, speed=2 shortens and raises it.
+void DrainSpeed(AudioTrackDecoder& t, bool flush) {
+    if (t.pcm.empty()) return;
+    const size_t total = t.pcm.size() / 2;
+    std::vector<float> out;
+    out.reserve(2048 * 2);
+    for (;;) {
+        const size_t i0 = static_cast<size_t>(std::floor(t.srcPos));
+        if (i0 >= total) break;
+        const double frac = t.srcPos - static_cast<double>(i0);
+        size_t i1 = i0 + 1;
+        if (i1 >= total) {
+            if (!flush) break;
+            i1 = i0;
+        }
+        const float l = static_cast<float>(t.pcm[2 * i0] + (t.pcm[2 * i1] - t.pcm[2 * i0]) * frac);
+        const float r = static_cast<float>(t.pcm[2 * i0 + 1] + (t.pcm[2 * i1 + 1] - t.pcm[2 * i0 + 1]) * frac);
+        out.push_back(l);
+        out.push_back(r);
+        t.srcPos += t.speed;
+        if (out.size() >= 2048 * 2) {
+            FeedAac(t, out.data(), static_cast<int>(out.size() / 2));
+            out.clear();
+        }
+    }
+    if (!out.empty()) FeedAac(t, out.data(), static_cast<int>(out.size() / 2));
+    if (flush) {
+        t.pcm.clear();
+        t.srcPos = 0.0;
+        return;
+    }
+    const size_t totalAfter = t.pcm.size() / 2;
+    if (totalAfter > 1) {
+        size_t keepFrom = static_cast<size_t>(std::floor(t.srcPos));
+        if (keepFrom > totalAfter - 1) keepFrom = totalAfter - 1;
+        if (keepFrom > 0) {
+            t.pcm.erase(t.pcm.begin(), t.pcm.begin() + static_cast<ptrdiff_t>(keepFrom * 2));
+            t.srcPos -= static_cast<double>(keepFrom);
+        }
+    }
+}
+
+void HandlePcm(AudioTrackDecoder& t, const float* data, int frames) {
+    if (frames <= 0) return;
+    if (t.speed == 1.0) {
+        FeedAac(t, data, frames);
+        return;
+    }
+    t.pcm.insert(t.pcm.end(), data, data + static_cast<size_t>(frames) * 2);
+    DrainSpeed(t, false);
+}
 
 void EncodeAudioFrame(AudioTrackDecoder& t, AVFrame* frame, double startSec, double endSec) {
     if (!frame || frame->nb_samples <= 0 || frame->sample_rate <= 0) return;
@@ -274,14 +337,10 @@ void EncodeAudioFrame(AudioTrackDecoder& t, AVFrame* frame, double startSec, dou
     std::vector<float> out(static_cast<size_t>(std::max(1, outCap)) * 2);
     uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(out.data())};
     const int got = swr_convert(t.swr, outPtrs, outCap, inPtrs, keep);
-    if (got > 0) {
-        const int64_t startPtsUs = t.outSamples * 1000000LL / 48000;
-        t.enc->EncodeInterleaved(out.data(), got, startPtsUs, [&t](Packet&& p) { t.packets.push_back(std::move(p)); });
-        t.outSamples += got;
-    }
+    if (got > 0) HandlePcm(t, out.data(), got);
 }
 
-bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double endSec, int bitrateKbps, std::vector<DecodedAudio>& out,
+bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double endSec, double speed, int bitrateKbps, std::vector<DecodedAudio>& out,
                           std::string* err) {
     AVFormatContext* fmt = nullptr;
     if (!OpenInput(inputPath, &fmt, err)) return false;
@@ -295,6 +354,7 @@ bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double
         auto t = std::make_unique<AudioTrackDecoder>();
         t->streamIndex = static_cast<int>(i);
         t->trackId = trackId++;
+        t->speed = speed;
         t->dec = avcodec_alloc_context3(codec);
         if (!t->dec || avcodec_parameters_to_context(t->dec, st->codecpar) < 0 || avcodec_open2(t->dec, codec, nullptr) < 0) {
             SR_WARN("clip export: cannot open audio decoder for stream %u", i);
@@ -349,12 +409,9 @@ bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double
             std::vector<float> out(static_cast<size_t>(std::max(1, outCap)) * 2);
             uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(out.data())};
             const int got = swr_convert(tr->swr, outPtrs, outCap, nullptr, 0);
-            if (got > 0) {
-                const int64_t startPtsUs = tr->outSamples * 1000000LL / 48000;
-                tr->enc->EncodeInterleaved(out.data(), got, startPtsUs, [&tr](Packet&& p) { tr->packets.push_back(std::move(p)); });
-                tr->outSamples += got;
-            }
+            if (got > 0) HandlePcm(*tr, out.data(), got);
         }
+        if (tr->speed != 1.0) DrainSpeed(*tr, true);
         tr->enc->Flush([&tr](Packet&& p) { tr->packets.push_back(std::move(p)); });
     }
     if (pkt) av_packet_free(&pkt);
@@ -476,6 +533,7 @@ const char* AnnotationTypeKey(AnnotationType t) {
         case AnnotationType::Rect: return "rect";
         case AnnotationType::Ellipse: return "ellipse";
         case AnnotationType::Marker: return "marker";
+        case AnnotationType::Blur: return "blur";
     }
     return "text";
 }
@@ -487,6 +545,7 @@ std::wstring AnnotationTypeLabel(AnnotationType t) {
         case AnnotationType::Rect: return L"Прямоугольник";
         case AnnotationType::Ellipse: return L"Овал";
         case AnnotationType::Marker: return L"Метка с номером";
+        case AnnotationType::Blur: return L"Размытие (пикселизация)";
     }
     return L"Аннотация";
 }
@@ -497,6 +556,7 @@ bool AnnotationTypeFromKey(const std::string& key, AnnotationType& out) {
     else if (key == "rect") out = AnnotationType::Rect;
     else if (key == "ellipse") out = AnnotationType::Ellipse;
     else if (key == "marker") out = AnnotationType::Marker;
+    else if (key == "blur") out = AnnotationType::Blur;
     else return false;
     return true;
 }
@@ -507,13 +567,52 @@ bool ClipEditProject::IsActive(const ClipAnnotation& a, double clipTimeSec) cons
     return true;
 }
 
+double ClipEditProject::OutputDurationSec() const {
+    const double srcDur = std::max(0.0, trimEndSec - trimStartSec);
+    return srcDur / std::clamp(speed, 0.25, 4.0);
+}
+
+void ClipCropGeometry(int aspect, int srcWidth, int srcHeight, int& outWidth, int& outHeight, double* normX, double* normY, double* normW,
+                      double* normH) {
+    aspect = std::clamp(aspect, 0, 3);
+    double target = 0.0;
+    if (aspect == static_cast<int>(ClipAspect::Vertical9x16)) target = 9.0 / 16.0;
+    else if (aspect == static_cast<int>(ClipAspect::Square1x1)) target = 1.0;
+    else if (aspect == static_cast<int>(ClipAspect::Vertical4x5)) target = 4.0 / 5.0;
+    double cw = 1.0, ch = 1.0;
+    if (target > 0.0 && srcWidth > 0 && srcHeight > 0) {
+        const double srcAspect = static_cast<double>(srcWidth) / static_cast<double>(srcHeight);
+        if (srcAspect > target)
+            cw = target / srcAspect;
+        else
+            ch = srcAspect / target;
+    }
+    const double nx = (1.0 - cw) * 0.5, ny = (1.0 - ch) * 0.5;
+    int w = srcWidth > 0 ? static_cast<int>(std::lround(srcWidth * cw)) : 0;
+    int h = srcHeight > 0 ? static_cast<int>(std::lround(srcHeight * ch)) : 0;
+    w &= ~1;
+    h &= ~1;
+    w = std::max(2, w);
+    h = std::max(2, h);
+    if (srcWidth > 0) w = std::min(w, srcWidth & ~1);
+    if (srcHeight > 0) h = std::min(h, srcHeight & ~1);
+    outWidth = w;
+    outHeight = h;
+    if (normX) *normX = nx;
+    if (normY) *normY = ny;
+    if (normW) *normW = cw;
+    if (normH) *normH = ch;
+}
+
 std::wstring ClipProjectPath(const std::wstring& videoPath) { return videoPath + L".sred.json"; }
 
 std::string ClipProjectToJson(const ClipEditProject& p) {
     Json j = Json::Object();
-    j.Set("version", 1);
+    j.Set("version", 2);
     j.Set("trimStartSec", p.trimStartSec);
     j.Set("trimEndSec", p.trimEndSec);
+    j.Set("speed", std::clamp(p.speed, 0.25, 4.0));
+    j.Set("aspect", std::clamp(p.aspect, 0, 3));
     Json arr = Json::Array();
     for (const ClipAnnotation& a : p.annotations) {
         Json o = Json::Object();
@@ -544,6 +643,8 @@ bool ClipProjectFromJson(const std::string& json, ClipEditProject& p, std::strin
     out.trimStartSec = std::max(0.0, j.GetDouble("trimStartSec", 0.0));
     out.trimEndSec = std::max(0.0, j.GetDouble("trimEndSec", 0.0));
     if (out.trimEndSec > 0.0 && out.trimEndSec < out.trimStartSec) std::swap(out.trimStartSec, out.trimEndSec);
+    out.speed = std::clamp(j.GetDouble("speed", 1.0), 0.25, 4.0);
+    out.aspect = std::clamp(j.GetInt("aspect", 0), 0, 3);
     if (const Json* arr = j.Find("annotations")) {
         if (arr->IsArray()) {
             for (const Json& o : arr->Items()) {
@@ -619,8 +720,51 @@ std::wstring ClipEditSuggestedOutputPath(const std::wstring& inputPath) {
 // ---------------------------------------------------------------------------------------------
 // Software annotation renderer.
 
+namespace {
+
+void PixelateAnnotationBgra(uint8_t* bgra, int width, int height, int stride, const ClipAnnotation& a, float scale) {
+    const int x0 = std::clamp(static_cast<int>(std::floor(std::min(a.x1, a.x2) * width)), 0, width);
+    const int x1 = std::clamp(static_cast<int>(std::ceil(std::max(a.x1, a.x2) * width)), 0, width);
+    const int y0 = std::clamp(static_cast<int>(std::floor(std::min(a.y1, a.y2) * height)), 0, height);
+    const int y1 = std::clamp(static_cast<int>(std::ceil(std::max(a.y1, a.y2) * height)), 0, height);
+    if (x1 <= x0 || y1 <= y0) return;
+    const int block = std::clamp(static_cast<int>(std::lround(std::max(8, a.size) * scale)), 3, 256);
+    for (int by = y0; by < y1; by += block) {
+        const int bh = std::min(block, y1 - by);
+        for (int bx = x0; bx < x1; bx += block) {
+            const int bw = std::min(block, x1 - bx);
+            uint64_t sb = 0, sg = 0, sr = 0;
+            for (int y = by; y < by + bh; ++y) {
+                const uint8_t* row = bgra + static_cast<size_t>(y) * stride + static_cast<size_t>(bx) * 4;
+                for (int x = 0; x < bw; ++x) {
+                    sb += row[x * 4 + 0];
+                    sg += row[x * 4 + 1];
+                    sr += row[x * 4 + 2];
+                }
+            }
+            const uint64_t n = static_cast<uint64_t>(bw) * static_cast<uint64_t>(bh);
+            const uint8_t B = static_cast<uint8_t>(sb / n), G = static_cast<uint8_t>(sg / n), R = static_cast<uint8_t>(sr / n);
+            for (int y = by; y < by + bh; ++y) {
+                uint8_t* row = bgra + static_cast<size_t>(y) * stride + static_cast<size_t>(bx) * 4;
+                for (int x = 0; x < bw; ++x) {
+                    row[x * 4 + 0] = B;
+                    row[x * 4 + 1] = G;
+                    row[x * 4 + 2] = R;
+                    row[x * 4 + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
 void DrawAnnotationsBgra(uint8_t* bgra, int width, int height, int stride, const ClipEditProject& p, double clipTimeSec) {
     if (!bgra || width <= 0 || height <= 0) return;
+    // Privacy blurs/pixelation are applied first directly on the BGRA buffer, under vector annotations.
+    for (const ClipAnnotation& a : p.annotations) {
+        if (a.type == AnnotationType::Blur && p.IsActive(a, clipTimeSec)) PixelateAnnotationBgra(bgra, width, height, stride, a, static_cast<float>(height) / 1080.0f);
+    }
     GdiplusToken();
     Gdiplus::Bitmap bmp(width, height, stride, PixelFormat32bppARGB, bgra);
     if (bmp.GetLastStatus() != Gdiplus::Ok) return;
@@ -636,6 +780,7 @@ void DrawAnnotationsBgra(uint8_t* bgra, int width, int height, int stride, const
             if (isMarker) ++markerIndex;
             continue;
         }
+        if (a.type == AnnotationType::Blur) continue;
         if (isMarker) {
             DrawOneAnnotation(g, a, width, height, markerIndex);
             ++markerIndex;
@@ -663,7 +808,8 @@ bool AnnotationContainsPoint(const ClipAnnotation& a, double nx, double ny, doub
             const double dx = ax - x1, dy = ay - y1;
             return dx * dx + dy * dy <= r * r;
         }
-        case AnnotationType::Rect: {
+        case AnnotationType::Rect:
+        case AnnotationType::Blur: {
             return ax >= std::min(x1, x2) - 0.01 && ax <= std::max(x1, x2) + 0.01 && ay >= std::min(y1, y2) - 0.01 && ay <= std::max(y1, y2) + 0.01;
         }
         case AnnotationType::Ellipse: {
@@ -714,20 +860,26 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
     proj.trimStartSec = std::clamp(proj.trimStartSec, 0.0, std::max(0.0, info.durationSec - 0.05));
     proj.trimEndSec = proj.trimEndSec <= 0.0 ? info.durationSec : std::clamp(proj.trimEndSec, 0.0, info.durationSec);
     if (proj.trimEndSec <= proj.trimStartSec + 0.05) return fail(L"Некорректный диапазон обрезки: конец должен быть больше начала");
-    const double outDuration = proj.trimEndSec - proj.trimStartSec;
-    const int W = info.width, H = info.height;
+    proj.speed = std::clamp(proj.speed, 0.25, 4.0);
+    proj.aspect = std::clamp(proj.aspect, 0, 3);
+    const double outDuration = (proj.trimEndSec - proj.trimStartSec) / proj.speed;
+    const int srcW = info.width, srcH = info.height;
+    int W = srcW, H = srcH;
+    double cropX = 0.0, cropY = 0.0, cropW = 1.0, cropH = 1.0;
+    ClipCropGeometry(proj.aspect, srcW, srcH, W, H, &cropX, &cropY, &cropW, &cropH);
+    const bool cropped = (W != srcW || H != srcH);
     int fps = req.fpsOverride > 0 ? req.fpsOverride : static_cast<int>(std::lround(info.fps));
     fps = std::clamp(fps, 1, 240);
     const int totalFrames = std::max(1, static_cast<int>(std::lround(outDuration * fps)));
 
-    // 1) Audio: decode all source audio streams and re-encode to AAC tracks (usually fast).
+    // 1) Audio: decode all source audio streams and re-encode to AAC tracks (with varispeed when speed != 1).
     std::vector<DecodedAudio> audio;
     std::string aerr;
-    if (!EncodeAllAudioTracks(req.inputPath, proj.trimStartSec, proj.trimEndSec, 192, audio, &aerr)) return fail(L"Ошибка обработки звука: " + Utf8ToWide(aerr));
+    if (!EncodeAllAudioTracks(req.inputPath, proj.trimStartSec, proj.trimEndSec, proj.speed, 192, audio, &aerr)) return fail(L"Ошибка обработки звука: " + Utf8ToWide(aerr));
     size_t audioPacketsTotal = 0;
     for (const auto& a : audio) audioPacketsTotal += a.packets.size();
-    SR_INFO("clip export: %dx%d @ %d fps, %.2f s (%d frames), %zu audio track(s), %zu audio packets", W, H, fps, outDuration, totalFrames, audio.size(),
-            audioPacketsTotal);
+    SR_INFO("clip export: %dx%d (source %dx%d) @ %d fps, %.2f s out (%.2f s source, speed %.2fx, aspect %d), %d frames, %zu audio track(s), %zu audio packets",
+            W, H, srcW, srcH, fps, outDuration, proj.trimEndSec - proj.trimStartSec, proj.speed, proj.aspect, totalFrames, audio.size(), audioPacketsTotal);
 
     // 2) Video decoder positioned at trimStart.
     VideoDecoder vd;
@@ -800,8 +952,10 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
     mc.video.bitrateKbps = nc.bitrateKbps;
     for (const auto& a : audio) mc.audio.push_back(a.cfg);
 
-    const int rowPitch = (W * 4 + 255) & ~255;
-    std::vector<uint8_t> bgra(static_cast<size_t>(rowPitch) * H);
+    const int srcRowPitch = (srcW * 4 + 255) & ~255;
+    const int outRowPitch = (W * 4 + 255) & ~255;
+    std::vector<uint8_t> fullBgra(static_cast<size_t>(srcRowPitch) * srcH);
+    std::vector<uint8_t> croppedBgra(cropped ? static_cast<size_t>(outRowPitch) * H : 0);
     std::vector<size_t> audioNext(audio.size(), 0);
 
     struct FrameGuard {
@@ -831,7 +985,8 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
             muxer.Abort();
             return fail(L"Экспорт отменён");
         }
-        const double target = proj.trimStartSec + i * frameDt;
+        // Output timeline -> source time: slow motion (speed < 1) repeats frames, speed > 1 drops them.
+        const double target = proj.trimStartSec + (i * frameDt) * proj.speed;
         // Pick the newest decoded frame whose PTS does not exceed the target time.
         while (haveNext && nextPts <= target + 1e-4) {
             av_frame_unref(cur.p);
@@ -846,19 +1001,32 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
             haveCur = true;
             haveNext = vd.ReadNext(next.p, nextPts);
         }
-        if (cur.p->width != W || cur.p->height != H) return fail(L"Размер кадра изменился во время экспорта");
+        if (cur.p->width != srcW || cur.p->height != srcH) return fail(L"Размер кадра изменился во время экспорта");
 
         if (!sws.p) {
-            sws.p = sws_getContext(W, H, static_cast<AVPixelFormat>(cur.p->format), W, H, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            sws.p = sws_getContext(srcW, srcH, static_cast<AVPixelFormat>(cur.p->format), srcW, srcH, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
             if (!sws.p) return fail(L"Не удалось создать конвертер кадров (swscale)");
         }
-        uint8_t* dstData[4] = {bgra.data(), nullptr, nullptr, nullptr};
-        int dstLines[4] = {rowPitch, 0, 0, 0};
-        sws_scale(sws.p, cur.p->data, cur.p->linesize, 0, H, dstData, dstLines);
+        uint8_t* dstData[4] = {fullBgra.data(), nullptr, nullptr, nullptr};
+        int dstLines[4] = {srcRowPitch, 0, 0, 0};
+        sws_scale(sws.p, cur.p->data, cur.p->linesize, 0, srcH, dstData, dstLines);
 
-        DrawAnnotationsBgra(bgra.data(), W, H, rowPitch, proj, i * frameDt);
+        uint8_t* frameBgra = fullBgra.data();
+        int frameStride = srcRowPitch;
+        if (cropped) {
+            const int cx0 = std::clamp(static_cast<int>(std::lround(cropX * srcW)), 0, srcW - W);
+            const int cy0 = std::clamp(static_cast<int>(std::lround(cropY * srcH)), 0, srcH - H);
+            for (int y = 0; y < H; ++y) {
+                std::memcpy(croppedBgra.data() + static_cast<size_t>(y) * outRowPitch,
+                            fullBgra.data() + static_cast<size_t>(cy0 + y) * srcRowPitch + static_cast<size_t>(cx0) * 4, static_cast<size_t>(W) * 4);
+            }
+            frameBgra = croppedBgra.data();
+            frameStride = outRowPitch;
+        }
 
-        context->UpdateSubresource(srcTex.Get(), 0, nullptr, bgra.data(), static_cast<UINT>(rowPitch), 0);
+        DrawAnnotationsBgra(frameBgra, W, H, frameStride, proj, i * frameDt);
+
+        context->UpdateSubresource(srcTex.Get(), 0, nullptr, frameBgra, static_cast<UINT>(frameStride), 0);
         const int poolIdx = conv.Convert(srcTex.Get(), &gerr);
         if (poolIdx < 0) return fail(L"GPU-преобразование кадра: " + Utf8ToWide(gerr));
 

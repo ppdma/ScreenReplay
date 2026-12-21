@@ -124,6 +124,13 @@ if ($recFile -ne $null) {
     $p = Invoke-Cli @("probe", $edited)
     $dur = Num $p "DURATION"
     Check "clip editor: exact trim 0.5-2.0s with annotations exported via NVENC (duration $dur)" ($o -match "RESULT=OK" -and $p -match "RESULT=OK" -and $p -match "SIZE=1280x720" -and $dur -ge 1.3 -and $dur -le 1.7) ($o + $p)
+
+    # 10. Clip editor v2: slow motion, 9:16 crop and blur/pixelation annotation.
+    $edited2 = Join-Path $d9 "edited_9x16_slow.mp4"
+    $o = Invoke-Cli @("edit", $recFile.FullName, $edited2, "--start", "0.5", "--end", "1.5", "--speed", "0.5", "--aspect", "9:16", "--demo", "--codec", "h264", "--bitrate", "6")
+    $p = Invoke-Cli @("probe", $edited2)
+    $dur = Num $p "DURATION"
+    Check "clip editor v2: 0.5x slow-motion + 9:16 crop + blur exported (404x720, duration $dur)" ($o -match "RESULT=OK" -and $p -match "RESULT=OK" -and $p -match "SIZE=404x720" -and $dur -ge 1.8 -and $dur -le 2.2) ($o + $p)
 } else {
     Check "clip editor: source recording available" $false ""
 }
