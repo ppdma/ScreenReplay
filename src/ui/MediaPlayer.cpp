@@ -9,6 +9,7 @@
 #include <mfapi.h>
 #include <mfplay.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include <string>
 
@@ -18,10 +19,28 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 constexpr wchar_t kPlayerClass[] = L"ScreenReplayPlayerWindow";
-constexpr UINT_PTR kPlayerTimer = 31;
+constexpr UINT kPlaybackEnded = WM_APP + 31;
+
+class PlayerEvents final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IMFPMediaPlayerCallback> {
+public:
+    PlayerEvents(HWND hwnd, UINT_PTR token) : hwnd_(hwnd), token_(token) {}
+
+    IFACEMETHODIMP_(void) OnMediaPlayerEvent(MFP_EVENT_HEADER* event) override {
+        if (event && SUCCEEDED(event->hrEvent) && event->eEventType == MFP_EVENT_TYPE_PLAYBACK_ENDED) {
+            PostMessageW(hwnd_, kPlaybackEnded, token_, 0);
+        }
+    }
+
+private:
+    HWND hwnd_;
+    UINT_PTR token_;
+};
 
 struct Player {
     HWND hwnd = nullptr;
+    UINT_PTR token = 0;
+    ComPtr<PlayerEvents> events;
     ComPtr<IMFPMediaPlayer> player;
     bool paused = false;
     bool mfStarted = false;
@@ -48,30 +67,19 @@ HRESULT BeginPlayback(Player& p, const std::wstring& path) {
     if (FAILED(hr)) return hr;
     p.mfStarted = true;
     // MFPlay builds the playback topology (EVR video + default audio renderer) and handles A/V sync.
-    hr = MFPCreateMediaPlayer(path.c_str(), TRUE, MFP_OPTION_NONE, nullptr, p.hwnd, &p.player);
+    p.events = Microsoft::WRL::Make<PlayerEvents>(p.hwnd, p.token);
+    if (!p.events) return E_OUTOFMEMORY;
+    hr = MFPCreateMediaPlayer(path.c_str(), TRUE, MFP_OPTION_NONE, p.events.Get(), p.hwnd, &p.player);
     return hr;
 }
 
 void TogglePause(Player& p) {
     if (!p.player) return;
     if (p.paused) {
-        p.player->Play();
-        p.paused = false;
+        if (SUCCEEDED(p.player->Play())) p.paused = false;
     } else {
-        p.player->Pause();
-        p.paused = true;
+        if (SUCCEEDED(p.player->Pause())) p.paused = true;
     }
-}
-
-bool QueryPosition(IMFPMediaPlayer* player, bool duration, LONGLONG& ticks) {
-    ticks = 0;
-    if (!player) return false;
-    PROPVARIANT var;
-    PropVariantInit(&var);
-    const HRESULT hr = duration ? player->GetDuration(GUID_NULL, &var) : player->GetPosition(GUID_NULL, &var);
-    if (SUCCEEDED(hr) && var.vt == VT_I8) ticks = var.hVal.QuadPart;
-    PropVariantClear(&var);
-    return SUCCEEDED(hr);
 }
 
 void RestartPlayback(Player& p) {
@@ -82,27 +90,29 @@ void RestartPlayback(Player& p) {
     var.hVal.QuadPart = 0;
     p.player->SetPosition(GUID_NULL, &var);
     PropVariantClear(&var);
-    p.player->Play();
-}
-
-void PollPlayback(Player& p) {
-    if (!p.player || p.paused) return;
-    LONGLONG dur = 0, pos = 0;
-    if (QueryPosition(p.player.Get(), true, dur) && QueryPosition(p.player.Get(), false, pos) && dur > 500000 && pos >= dur - 600000) {
-        // Loop clips automatically (positions are in 100 ns units).
-        RestartPlayback(p);
-    }
+    if (SUCCEEDED(p.player->Play())) p.paused = false;
 }
 
 LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-        case WM_CREATE:
+        case WM_CREATE: {
+            static UINT_PTR nextToken = 0;
             g_player = new Player();
             g_player->hwnd = hwnd;
+            g_player->token = ++nextToken;
             return 0;
-        case WM_TIMER:
-            if (g_player && wParam == kPlayerTimer) {
-                PollPlayback(*g_player);
+        }
+        case kPlaybackEnded:
+            if (g_player && g_player->hwnd == hwnd && wParam == g_player->token && !g_player->paused) {
+                RestartPlayback(*g_player);
+            }
+            return 0;
+        case WM_PAINT:
+            if (g_player && g_player->player) {
+                PAINTSTRUCT paint{};
+                BeginPaint(hwnd, &paint);
+                g_player->player->UpdateVideo();
+                EndPaint(hwnd, &paint);
                 return 0;
             }
             break;
@@ -117,7 +127,6 @@ LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 if (wParam == 'R' || wParam == VK_HOME) {
-                    g_player->paused = false;
                     RestartPlayback(*g_player);
                     return 0;
                 }
@@ -131,7 +140,6 @@ LRESULT CALLBACK PlayerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_DESTROY:
             if (g_player && g_player->hwnd == hwnd) {
-                KillTimer(hwnd, kPlayerTimer);
                 Player* p = g_player;
                 g_player = nullptr;
                 delete p;
@@ -185,7 +193,6 @@ bool OpenMediaPlayer(HWND owner, const std::wstring& path, const std::wstring& d
     }
     ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
-    SetTimer(hwnd, kPlayerTimer, 80, nullptr);
     SetFocus(hwnd);
     return true;
 }

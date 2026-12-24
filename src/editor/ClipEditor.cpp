@@ -244,11 +244,14 @@ struct AudioTrackDecoder {
     bool atempoTried = false;
     bool useAtempo = false;
     int64_t inSamples = 0;
-    // Slow-mo zone support: collect trimmed 48 kHz stereo PCM for the clip and remap source time zones.
-    bool slowmo = false;
-    double slow0 = 0.0, slow1 = 0.0, slowSpeed = 0.5;
-    std::vector<float>* rawOut = nullptr;
-    std::vector<float> pcmAll;
+    // Keep only the current decoded block and the active tempo stage per track.
+    std::vector<float> resampled;
+    int64_t sourceSamples = 0;
+    int64_t zoneEnds[2]{};
+    int zone = 2;  // 0: before slow-mo, 1: slow-mo, 2: after slow-mo (or whole clip).
+    double baseSpeed = 1.0;
+    double slowSpeed = 0.5;
+    bool processingError = false;
 
     ~AudioTrackDecoder() {
         if (fg) avfilter_graph_free(&fg);
@@ -259,10 +262,6 @@ struct AudioTrackDecoder {
 
 void FeedAac(AudioTrackDecoder& t, const float* data, int frames) {
     if (frames <= 0) return;
-    if (t.rawOut) {
-        t.rawOut->insert(t.rawOut->end(), data, data + static_cast<size_t>(frames) * 2);
-        return;
-    }
     const int64_t startPtsUs = t.outSamples * 1000000LL / 48000;
     t.enc->EncodeInterleaved(data, frames, startPtsUs, [&t](Packet&& p) { t.packets.push_back(std::move(p)); });
     t.outSamples += frames;
@@ -314,10 +313,16 @@ void DrainSpeed(AudioTrackDecoder& t, bool flush) {
 void PullAtempo(AudioTrackDecoder& t) {
     if (!t.fsink) return;
     AVFrame* out = av_frame_alloc();
-    if (!out) return;
+    if (!out) {
+        t.processingError = true;
+        return;
+    }
     for (;;) {
         const int r = av_buffersink_get_frame(t.fsink, out);
-        if (r < 0) break;
+        if (r < 0) {
+            if (r != AVERROR(EAGAIN) && r != AVERROR_EOF) t.processingError = true;
+            break;
+        }
         if (out->nb_samples > 0 && out->format == AV_SAMPLE_FMT_FLT) FeedAac(t, reinterpret_cast<const float*>(out->data[0]), out->nb_samples);
         av_frame_unref(out);
     }
@@ -328,7 +333,7 @@ void PullAtempo(AudioTrackDecoder& t) {
 bool InitAtempo(AudioTrackDecoder& t, double speed) {
     if (t.atempoTried) return t.useAtempo;
     t.atempoTried = true;
-    if (!(speed >= 0.25 && speed <= 4.0) || std::fabs(speed - 1.0) < 1e-6) return false;
+    if (!(speed >= 0.1 && speed <= 4.0) || std::fabs(speed - 1.0) < 1e-6) return false;
     std::vector<double> factors;
     double rem = speed;
     while (rem < 0.5 - 1e-9) {
@@ -379,14 +384,19 @@ void HandlePcm(AudioTrackDecoder& t, const float* data, int frames) {
     }
     if (t.preservePitch && InitAtempo(t, t.speed)) {
         AVFrame* f = av_frame_alloc();
-        if (!f) return;
+        if (!f) {
+            t.processingError = true;
+            return;
+        }
         f->nb_samples = frames;
         f->format = AV_SAMPLE_FMT_FLT;
         f->sample_rate = 48000;
         av_channel_layout_default(&f->ch_layout, 2);
         f->pts = t.inSamples;
+        f->duration = frames;
         if (av_frame_get_buffer(f, 0) < 0) {
             av_frame_free(&f);
+            t.processingError = true;
             return;
         }
         std::memcpy(f->data[0], data, static_cast<size_t>(frames) * 2 * sizeof(float));
@@ -394,16 +404,43 @@ void HandlePcm(AudioTrackDecoder& t, const float* data, int frames) {
         const int r = av_buffersrc_add_frame_flags(t.fsrc, f, 0);
         av_frame_free(&f);
         if (r >= 0) PullAtempo(t);
+        else t.processingError = true;
         return;
     }
     t.pcm.insert(t.pcm.end(), data, data + static_cast<size_t>(frames) * 2);
     DrainSpeed(t, false);
 }
 
-void FlushAtempo(AudioTrackDecoder& t) {
-    if (!t.useAtempo || !t.fsrc) return;
-    av_buffersrc_add_frame_flags(t.fsrc, nullptr, 0);
-    PullAtempo(t);
+void FinishTempoZone(AudioTrackDecoder& t) {
+    if (t.useAtempo) {
+        if (av_buffersrc_add_frame_flags(t.fsrc, nullptr, 0) >= 0) PullAtempo(t);
+        else t.processingError = true;
+    } else {
+        DrainSpeed(t, true);
+    }
+    if (t.fg) avfilter_graph_free(&t.fg);
+    t.fsrc = nullptr;
+    t.fsink = nullptr;
+    t.atempoTried = false;
+    t.useAtempo = false;
+    t.inSamples = 0;
+}
+
+void RoutePcm(AudioTrackDecoder& t, const float* data, int frames) {
+    while (frames > 0 && !t.processingError) {
+        if (t.zone < 2 && t.sourceSamples == t.zoneEnds[t.zone]) {
+            FinishTempoZone(t);
+            ++t.zone;
+            t.speed = t.zone == 1 ? t.slowSpeed : t.baseSpeed;
+            continue;
+        }
+        const int count = t.zone == 2 ? frames :
+            static_cast<int>(std::min<int64_t>(frames, t.zoneEnds[t.zone] - t.sourceSamples));
+        HandlePcm(t, data, count);
+        t.sourceSamples += count;
+        data += static_cast<size_t>(count) * 2;
+        frames -= count;
+    }
 }
 
 void EncodeAudioFrame(AudioTrackDecoder& t, AVFrame* frame, double startSec, double endSec) {
@@ -429,6 +466,7 @@ void EncodeAudioFrame(AudioTrackDecoder& t, AVFrame* frame, double startSec, dou
                                 frame->sample_rate, 0, nullptr) < 0 ||
             !t.swr || swr_init(t.swr) < 0) {
             SR_WARN("clip export: swr_init failed for audio track %d", t.trackId);
+            t.processingError = true;
             return;
         }
     }
@@ -441,19 +479,23 @@ void EncodeAudioFrame(AudioTrackDecoder& t, AVFrame* frame, double startSec, dou
     } else {
         inPtrs[0] = frame->extended_data[0] + static_cast<size_t>(skip) * bps * channels;
     }
-    const int outCap = swr_get_out_samples(t.swr, keep) + 64;
-    std::vector<float> out(static_cast<size_t>(std::max(1, outCap)) * 2);
-    uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(out.data())};
-    const int got = swr_convert(t.swr, outPtrs, outCap, inPtrs, keep);
-    if (got > 0) {
-        if (t.slowmo) t.pcmAll.insert(t.pcmAll.end(), out.data(), out.data() + static_cast<size_t>(got) * 2);
-        else HandlePcm(t, out.data(), got);
+    const int outCap = swr_get_out_samples(t.swr, keep);
+    if (outCap < 0) {
+        t.processingError = true;
+        return;
     }
+    t.resampled.resize(static_cast<size_t>(outCap) * 2);
+    uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(t.resampled.data())};
+    const int got = swr_convert(t.swr, outPtrs, outCap, inPtrs, keep);
+    if (got > 0) RoutePcm(t, t.resampled.data(), got);
+    if (got < 0) t.processingError = true;
 }
 
-bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double endSec, double speed, bool preservePitch, bool slowmo,
-                          double slowStart, double slowEnd, double slowSpeed, int bitrateKbps,
+bool EncodeAllAudioTracks(const std::wstring& inputPath, const ClipEditProject& project, const ClipTimeMap& timeMap,
+                          int bitrateKbps, const std::atomic<bool>& cancel,
                           std::vector<DecodedAudio>& out, std::string* err) {
+    const double startSec = project.trimStartSec;
+    const double endSec = project.trimEndSec;
     AVFormatContext* fmt = nullptr;
     if (!OpenInput(inputPath, &fmt, err)) return false;
     std::vector<std::unique_ptr<AudioTrackDecoder>> tracks;
@@ -466,12 +508,14 @@ bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double
         auto t = std::make_unique<AudioTrackDecoder>();
         t->streamIndex = static_cast<int>(i);
         t->trackId = trackId++;
-        t->speed = speed;
-        t->preservePitch = preservePitch;
-        t->slowmo = slowmo;
-        t->slow0 = slowStart;
-        t->slow1 = slowEnd;
-        t->slowSpeed = slowSpeed;
+        t->speed = t->baseSpeed = project.speed;
+        t->preservePitch = project.preservePitch;
+        if (timeMap.src.size() == 4) {
+            t->zone = 0;
+            t->zoneEnds[0] = std::llround((timeMap.src[1] - startSec) * 48000.0);
+            t->zoneEnds[1] = std::llround((timeMap.src[2] - startSec) * 48000.0);
+            t->slowSpeed = std::clamp(project.slowmoSpeed, 0.1, 0.99);
+        }
         t->dec = avcodec_alloc_context3(codec);
         if (!t->dec || avcodec_parameters_to_context(t->dec, st->codecpar) < 0 || avcodec_open2(t->dec, codec, nullptr) < 0) {
             SR_WARN("clip export: cannot open audio decoder for stream %u", i);
@@ -496,7 +540,7 @@ bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     bool ok = pkt && frame;
-    while (ok && av_read_frame(fmt, pkt) >= 0) {
+    while (ok && !cancel.load() && av_read_frame(fmt, pkt) >= 0) {
         for (auto& tr : tracks) {
             if (tr->streamIndex != pkt->stream_index) continue;
             if (avcodec_send_packet(tr->dec, pkt) >= 0) {
@@ -506,6 +550,7 @@ bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double
                     if (r < 0) break;
                     EncodeAudioFrame(*tr, frame, startSec, endSec);
                     av_frame_unref(frame);
+                    if (tr->processingError) { ok = false; break; }
                 }
             }
             break;
@@ -514,66 +559,40 @@ bool EncodeAllAudioTracks(const std::wstring& inputPath, double startSec, double
     }
     // Drain decoders and resamplers.
     for (auto& tr : tracks) {
+        if (!ok || cancel.load()) break;
         avcodec_send_packet(tr->dec, nullptr);
         for (;;) {
             const int r = avcodec_receive_frame(tr->dec, frame);
             if (r != 0) break;
             EncodeAudioFrame(*tr, frame, startSec, endSec);
             av_frame_unref(frame);
+            if (tr->processingError) break;
         }
-        if (tr->swr) {
-            const int outCap = swr_get_out_samples(tr->swr, 0) + 64;
-            std::vector<float> out(static_cast<size_t>(std::max(1, outCap)) * 2);
-            uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(out.data())};
-            const int got = swr_convert(tr->swr, outPtrs, outCap, nullptr, 0);
-            if (got > 0) {
-                if (tr->slowmo) tr->pcmAll.insert(tr->pcmAll.end(), out.data(), out.data() + static_cast<size_t>(got) * 2);
-                else HandlePcm(*tr, out.data(), got);
-            }
-        }
-        if (tr->slowmo) {
-            // Split collected clip PCM into: global speed | slow-mo zone | global speed and time-stretch each zone.
-            const double sr = 48000.0;
-            const int totalFrames = static_cast<int>(tr->pcmAll.size() / 2);
-            const int f0 = std::clamp(static_cast<int>(std::llround((tr->slow0 - startSec) * sr)), 0, totalFrames);
-            const int f1 = std::clamp(static_cast<int>(std::llround((tr->slow1 - startSec) * sr)), 0, totalFrames);
-            std::vector<float> processed;
-            processed.reserve(tr->pcmAll.size() * 2);
-            auto processZone = [&](int from, int to, double zoneSpeed) {
-                if (to <= from) return;
-                const float* data = tr->pcmAll.data() + static_cast<size_t>(from) * 2;
-                const int frames = to - from;
-                if (std::fabs(zoneSpeed - 1.0) < 1e-6) {
-                    processed.insert(processed.end(), data, data + static_cast<size_t>(frames) * 2);
-                    return;
+        if (tr->swr && !tr->processingError) {
+            constexpr int drainFrames = 1024;
+            tr->resampled.resize(drainFrames * 2);
+            uint8_t* output[1] = {reinterpret_cast<uint8_t*>(tr->resampled.data())};
+            while (!cancel.load() && !tr->processingError) {
+                const int got = swr_convert(tr->swr, output, drainFrames, nullptr, 0);
+                if (got <= 0) {
+                    if (got < 0) tr->processingError = true;
+                    break;
                 }
-                AudioTrackDecoder tmp;
-                tmp.speed = zoneSpeed;
-                tmp.preservePitch = tr->preservePitch;
-                tmp.trackId = tr->trackId;
-                tmp.rawOut = &processed;
-                HandlePcm(tmp, data, frames);
-                if (tmp.useAtempo) FlushAtempo(tmp);
-                else DrainSpeed(tmp, true);
-            };
-            processZone(0, f0, tr->speed);
-            processZone(f0, f1, tr->slowSpeed);
-            processZone(f1, totalFrames, tr->speed);
-            for (size_t off = 0; off + 2 <= processed.size();) {
-                const int n = static_cast<int>(std::min<size_t>(4800, (processed.size() - off) / 2));
-                FeedAac(*tr, processed.data() + off, n);
-                off += static_cast<size_t>(n) * 2;
+                RoutePcm(*tr, tr->resampled.data(), got);
             }
-            tr->pcmAll.clear();
-        } else if (tr->speed != 1.0) {
-            if (tr->useAtempo) FlushAtempo(*tr);
-            else DrainSpeed(*tr, true);
         }
+        if (cancel.load()) break;
+        if (!tr->processingError) FinishTempoZone(*tr);
+        if (tr->processingError) { ok = false; break; }
         tr->enc->Flush([&tr](Packet&& p) { tr->packets.push_back(std::move(p)); });
     }
     if (pkt) av_packet_free(&pkt);
     if (frame) av_frame_free(&frame);
     avformat_close_input(&fmt);
+    if (!ok || cancel.load()) {
+        if (err) *err = cancel.load() ? "Cancelled" : "Audio decoding or tempo processing failed";
+        return false;
+    }
 
     for (auto& tr : tracks) {
         if (tr->packets.empty()) continue;
@@ -1161,7 +1180,6 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
     if (proj.trimEndSec <= proj.trimStartSec + 0.05) return fail(L"Некорректный диапазон обрезки: конец должен быть больше начала");
     proj.speed = std::clamp(proj.speed, 0.25, 4.0);
     proj.aspect = std::clamp(proj.aspect, 0, 3);
-    const bool hasSlowmo = proj.slowmoEnabled && proj.slowmoEndSec > proj.slowmoStartSec + 0.01;
     const ClipTimeMap timeMap = BuildClipTimeMap(proj);
     const double outDuration = timeMap.TotalOutputSec();
     const int srcW = info.width, srcH = info.height;
@@ -1176,7 +1194,10 @@ bool ExportClip(const ClipExportRequest& req, ClipExportProgress& progress, std:
     // 1) Audio: decode all source audio streams and re-encode to AAC tracks (with varispeed when speed != 1).
     std::vector<DecodedAudio> audio;
     std::string aerr;
-    if (!EncodeAllAudioTracks(req.inputPath, proj.trimStartSec, proj.trimEndSec, proj.speed, proj.preservePitch, hasSlowmo, proj.slowmoStartSec, proj.slowmoEndSec, proj.slowmoSpeed, 192, audio, &aerr)) return fail(L"Ошибка обработки звука: " + Utf8ToWide(aerr));
+    if (!EncodeAllAudioTracks(req.inputPath, proj, timeMap, 192, progress.cancel, audio, &aerr)) {
+        if (progress.cancel.load()) return fail(L"Экспорт отменён");
+        return fail(L"Ошибка обработки звука: " + Utf8ToWide(aerr));
+    }
     size_t audioPacketsTotal = 0;
     for (const auto& a : audio) audioPacketsTotal += a.packets.size();
     SR_INFO("clip export: %dx%d (source %dx%d) @ %d fps, %.2f s out (%.2f s source, speed %.2fx, aspect %d), %d frames, %zu audio track(s), %zu audio packets",

@@ -29,6 +29,8 @@ struct RecordingSessionConfig {
 struct RecordingSessionStats {
     bool active = false;
     size_t queueDepth = 0;
+    size_t pendingBytes = 0;      // Includes the packet being written.
+    size_t peakPendingBytes = 0;
     uint64_t bytesEnqueued = 0;
     uint64_t bytesWritten = 0;
     uint64_t droppedPackets = 0;
@@ -42,7 +44,7 @@ public:
     // Called from the writer thread whenever a part is finalized (ok=false: message explains what was kept).
     using FinalizedCallback = std::function<void(const std::wstring& path, bool ok, const std::wstring& message)>;
 
-    explicit RecordingSession(size_t maxQueuePackets = 1024);
+    explicit RecordingSession(size_t maxQueuePackets = 1024, size_t maxQueueBytes = 64ULL * 1024 * 1024);
     ~RecordingSession();
     RecordingSession(const RecordingSession&) = delete;
     RecordingSession& operator=(const RecordingSession&) = delete;

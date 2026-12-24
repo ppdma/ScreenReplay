@@ -574,4 +574,15 @@ TEST_CASE(editor_slowmo_zone_mapping_and_export) {
     CHECK_NEAR(info.fps, 30.0, 0.2);
     CHECK_NEAR(info.durationSec, 3.0, 0.15);
     CHECK_EQ(info.audioTracks, 1);
+
+    // The slow zone begins at the trim boundary. The first tempo stage has zero samples.
+    req.project.preservePitch = false;
+    req.project.trimStartSec = 0.5;
+    req.project.slowmoStartSec = 0.25;
+    req.outputPath = JoinPath(kEditorDir(), L"slowmo_varispeed_boundary.mp4");
+    DeleteFileW(req.outputPath.c_str());
+    CHECK(ExportClip(req, progress, &err));
+    CHECK(MediaRemuxer::Probe(req.outputPath, info, &merr));
+    CHECK_NEAR(info.durationSec, 2.5, 0.15);
+    CHECK_EQ(info.audioTracks, 1);
 }

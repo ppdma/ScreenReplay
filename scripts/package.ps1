@@ -3,7 +3,8 @@
 param(
     [ValidateSet("debug", "release")]
     [string]$Config = "release",
-    [string]$Version = "0.10.0",
+    [ValidatePattern('^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$')]
+    [string]$Version = "0.10.1",
     [string]$NsisDir = "",
     [switch]$SkipBuild,
     [switch]$SkipInstaller
@@ -21,7 +22,15 @@ if (-not (Test-Path (Join-Path $bin "ScreenReplay.exe"))) { throw "ScreenReplay.
 
 $dist = Join-Path $root "dist"
 $stage = Join-Path $dist "ScreenReplay-$Version-win64"
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+if (Test-Path -LiteralPath $stage) {
+    $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
+    $resolvedDist = (Resolve-Path -LiteralPath $dist).Path
+    if ((Split-Path -Parent $resolvedStage) -ne $resolvedDist -or
+        ((Get-Item -LiteralPath $resolvedStage).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected packaging directory: $resolvedStage"
+    }
+    Remove-Item -LiteralPath $resolvedStage -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item (Join-Path $bin "ScreenReplay.exe") $stage
 Copy-Item (Join-Path $bin "sr_cli.exe") $stage
@@ -60,3 +69,12 @@ if (-not $SkipInstaller) {
         Write-Host "Installer: $(Join-Path $dist "ScreenReplay-$Version-setup.exe")"
     }
 }
+
+$artifacts = @($zip)
+$setup = Join-Path $dist "ScreenReplay-$Version-setup.exe"
+if (-not $SkipInstaller -and (Test-Path -LiteralPath $setup -PathType Leaf)) { $artifacts += $setup }
+$checksums = foreach ($artifact in $artifacts) {
+    $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $([IO.Path]::GetFileName($artifact))"
+}
+$checksums | Set-Content -LiteralPath (Join-Path $dist "ScreenReplay-$Version-SHA256SUMS.txt") -Encoding ASCII

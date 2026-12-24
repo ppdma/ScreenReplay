@@ -4,6 +4,9 @@
 #include "common/Logger.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cwchar>
 #include <limits>
@@ -14,6 +17,10 @@ namespace {
 constexpr uint32_t kDiskMagic = 0x4B505253;  // "SRPK"
 constexpr uint64_t kSegmentRollBytes = 8ULL * 1024 * 1024;
 constexpr uint64_t kSegmentHardMaxBytes = 48ULL * 1024 * 1024;
+constexpr size_t kMaxPendingPackets = 4096;
+constexpr size_t kDiskBatchPackets = 32;
+constexpr size_t kDiskBatchBytes = 512 * 1024;
+constexpr auto kSnapshotWriteWait = std::chrono::milliseconds(250);
 constexpr int64_t kRetentionMarginUs = 3LL * 1000000;  // extra tail so a keyframe before the window is available
 
 struct DiskPacketHeader {
@@ -55,11 +62,77 @@ struct DiskSegment {
     }
 };
 
-ReplayBuffer::ReplayBuffer() = default;
+namespace {
+bool CloseWriter(DiskSegment& segment) {
+    if (!segment.writer) return true;
+    FILE* writer = segment.writer;
+    segment.writer = nullptr;
+    return std::fclose(writer) == 0;
+}
+
+std::shared_ptr<DiskSegment> OpenSegment(const std::wstring& directory) {
+    if (!EnsureDir(directory)) return {};
+    static std::atomic_uint64_t nextId = 1;
+    auto seg = std::make_shared<DiskSegment>();
+    seg->id = nextId.fetch_add(1, std::memory_order_relaxed);
+    seg->path = JoinPath(directory, FormatStrW(L"rb_%lu_%06llu.bin", GetCurrentProcessId(),
+                                              static_cast<unsigned long long>(seg->id)));
+    seg->writer = _wfsopen(seg->path.c_str(), L"w+b", _SH_DENYNO);
+    if (!seg->writer) {
+        SR_ERROR("replay: cannot create segment file: %s", WideToUtf8(seg->path).c_str());
+        return {};
+    }
+    // Keep the file protected against stale-file cleanup while a snapshot holds it.
+    seg->reader = CreateFileW(seg->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+    if (seg->reader == INVALID_HANDLE_VALUE) {
+        SR_ERROR("replay: cannot open segment reader: %lu", GetLastError());
+        return {};
+    }
+    std::setvbuf(seg->writer, nullptr, _IOFBF, 256 * 1024);
+    return seg;
+}
+
+StoredPacket PacketIndex(const Packet& p) {
+    StoredPacket sp;
+    sp.track = p.track;
+    sp.flags = p.flags;
+    sp.ptsUs = p.ptsUs;
+    sp.dtsUs = p.dtsUs;
+    sp.durationUs = p.durationUs;
+    sp.wallUs = p.wallUs;
+    sp.size = static_cast<uint32_t>(p.data.size());
+    return sp;
+}
+
+bool WritePacket(const Packet& packet, const std::wstring& directory,
+                 std::shared_ptr<DiskSegment>& current, StoredPacket& entry) {
+    const uint64_t frameBytes = sizeof(DiskPacketHeader) + packet.data.size();
+    if (current && current->size > 0) {
+        const auto nextSize = current->size + frameBytes;
+        if (nextSize > kSegmentHardMaxBytes || (packet.IsVideo() && packet.IsKeyframe() && nextSize > kSegmentRollBytes)) {
+            if (!CloseWriter(*current)) return false;
+            current.reset();
+        }
+    }
+    if (!current) current = OpenSegment(directory);
+    if (!current) return false;
+    entry = PacketIndex(packet);
+    DiskPacketHeader header{kDiskMagic, entry.track, entry.flags, 0, entry.ptsUs, entry.dtsUs,
+                            entry.durationUs, entry.wallUs, entry.size, sizeof(DiskPacketHeader)};
+    if (!WriteAll(current->writer, &header, sizeof(header)) ||
+        !WriteAll(current->writer, packet.data.data(), packet.data.size())) return false;
+    entry.offset = current->size + sizeof(header);
+    entry.segment = current;
+    current->size += frameBytes;
+    return true;
+}
+}  // namespace
+
+ReplayBuffer::ReplayBuffer(size_t diskQueueLimitBytes) : diskQueueLimitBytes_(diskQueueLimitBytes) {}
+
 ReplayBuffer::~ReplayBuffer() {
-    std::lock_guard<std::mutex> lk(mu_);
-    entries_.clear();
-    current_.reset();
+    StopDiskWriter();
 }
 
 uint64_t ReplayBuffer::EstimateBytes(int videoBitrateMbps, int durationSec, int audioTracks, int audioKbps) {
@@ -83,75 +156,84 @@ ReplayStorageMode ReplayBuffer::ChooseMode(const std::string& requested, int vid
 }
 
 void ReplayBuffer::Configure(int64_t durationUs, ReplayStorageMode mode, const std::wstring& tempDir, int64_t maxBytes) {
-    std::lock_guard<std::mutex> lk(mu_);
-    CloseCurrentSegmentLocked();
-    entries_.clear();
-    totalBytes_ = 0;
-    hasData_ = false;
-    newestPts_ = 0;
-    durationUs_ = std::max<int64_t>(durationUs, 1000000);
-    mode_ = mode;
-    maxBytes_ = maxBytes;
-    tempDir_ = tempDir;
-    if (mode_ == ReplayStorageMode::Disk) {
-        EnsureDir(tempDir_);
+    std::lock_guard lifecycle(lifecycleMu_);
+    StopDiskWriter();
+    std::deque<StoredPacket> retired;
+    {
+        std::lock_guard lk(mu_);
+        ResetIndexLocked(retired);
+        durationUs_ = std::max<int64_t>(durationUs, 1000000);
+        mode_ = mode;
+        maxBytes_ = maxBytes;
+        tempDir_ = tempDir;
+    }
+    retired.clear();
+    if (mode == ReplayStorageMode::Disk) {
+        EnsureDir(tempDir);
         // Remove segment files left over from an earlier crash.
         WIN32_FIND_DATAW fd{};
-        const std::wstring pattern = JoinPath(tempDir_, L"rb_*.bin");
+        const std::wstring pattern = JoinPath(tempDir, L"rb_*.bin");
         HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
         if (h != INVALID_HANDLE_VALUE) {
             do {
                 if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                    DeleteFileW(JoinPath(tempDir_, fd.cFileName).c_str());
+                    DeleteFileW(JoinPath(tempDir, fd.cFileName).c_str());
                 }
             } while (FindNextFileW(h, &fd));
             FindClose(h);
         }
     }
+    std::lock_guard lk(mu_);
+    resetting_ = false;
+    if (mode == ReplayStorageMode::Disk) {
+        diskThread_ = std::thread([this, directory = tempDir] { DiskWriter(directory); });
+        diskStop_ = false;
+    }
 }
 
 void ReplayBuffer::Clear() {
-    std::lock_guard<std::mutex> lk(mu_);
-    CloseCurrentSegmentLocked();
-    entries_.clear();
+    std::lock_guard lifecycle(lifecycleMu_);
+    StopDiskWriter();
+    std::deque<StoredPacket> retired;
+    {
+        std::lock_guard lk(mu_);
+        ResetIndexLocked(retired);
+        resetting_ = false;
+        if (mode_ == ReplayStorageMode::Disk) {
+            diskThread_ = std::thread([this, directory = tempDir_] { DiskWriter(directory); });
+            diskStop_ = false;
+        }
+    }
+}
+
+void ReplayBuffer::ResetIndexLocked(std::deque<StoredPacket>& retired) {
+    entries_.swap(retired);
     totalBytes_ = 0;
     hasData_ = false;
     newestPts_ = 0;
+    newestSubmittedPts_ = 0;
+    diskPendingBytes_ = 0;
+    diskPendingPackets_ = 0;
+    diskPeakPendingBytes_ = 0;
+    diskSubmitted_ = 0;
+    diskCompleted_ = 0;
+    diskDroppedPackets_ = 0;
+    diskWriteErrors_ = 0;
+    diskNeedsKeyframe_ = false;
 }
 
-void ReplayBuffer::CloseCurrentSegmentLocked() {
-    if (current_) {
-        if (current_->writer) {
-            std::fflush(current_->writer);
-            std::fclose(current_->writer);
-            current_->writer = nullptr;
-        }
-        current_.reset();
+void ReplayBuffer::StopDiskWriter() {
+    std::deque<PendingPacket> discarded;
+    {
+        std::lock_guard lk(mu_);
+        resetting_ = true;
+        diskStop_ = true;
+        ++epoch_;
+        diskQueue_.swap(discarded);
     }
-}
-
-void ReplayBuffer::RollSegmentLocked() {
-    CloseCurrentSegmentLocked();
-    EnsureDir(tempDir_);
-    auto seg = std::make_shared<DiskSegment>();
-    seg->id = nextSegmentId_++;
-    seg->path = JoinPath(tempDir_, FormatStrW(L"rb_%06llu.bin", static_cast<unsigned long long>(seg->id)));
-    seg->writer = _wfsopen(seg->path.c_str(), L"w+b", _SH_DENYNO);
-    if (!seg->writer) {
-        SR_ERROR("replay: cannot create segment file: %s", WideToUtf8(seg->path).c_str());
-        return;
-    }
-    seg->reader = CreateFileW(seg->path.c_str(), GENERIC_READ,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
-    if (seg->reader == INVALID_HANDLE_VALUE) {
-        SR_ERROR("replay: cannot open segment reader: %lu", GetLastError());
-        seg->writer = nullptr;  // destructor closes and deletes
-        return;
-    }
-    // Small stdio buffer reduces syscalls; we flush on keyframes and before snapshots.
-    std::setvbuf(seg->writer, nullptr, _IOFBF, 256 * 1024);
-    current_ = std::move(seg);
+    diskReady_.notify_one();
+    diskCommitted_.notify_all();
+    if (diskThread_.joinable()) diskThread_.join();
 }
 
 void ReplayBuffer::Push(Packet&& p) {
@@ -160,78 +242,140 @@ void ReplayBuffer::Push(Packet&& p) {
 
 void ReplayBuffer::Push(std::shared_ptr<const Packet> pkt) {
     if (!pkt || pkt->data.empty()) return;
-    const Packet& p = *pkt;
-    std::lock_guard<std::mutex> lk(mu_);
-
-    StoredPacket sp;
-    sp.track = p.track;
-    sp.flags = p.flags;
-    sp.ptsUs = p.ptsUs;
-    sp.dtsUs = p.dtsUs;
-    sp.durationUs = p.durationUs;
-    sp.wallUs = p.wallUs;
-    sp.size = static_cast<uint32_t>(p.data.size());
-
+    RetiredSegments retired;
+    std::unique_lock lk(mu_);
+    if (resetting_) return;
     if (mode_ == ReplayStorageMode::Ram) {
-        sp.ram = std::move(pkt);  // shared, no payload copy
-        entries_.push_back(std::move(sp));
-    } else {
-        if (!current_) {
-            RollSegmentLocked();
-            if (!current_) return;
-        }
-        DiskPacketHeader h{};
-        h.magic = kDiskMagic;
-        h.track = sp.track;
-        h.flags = sp.flags;
-        h.ptsUs = sp.ptsUs;
-        h.dtsUs = sp.dtsUs;
-        h.durationUs = sp.durationUs;
-        h.wallUs = sp.wallUs;
-        h.size = static_cast<uint32_t>(p.data.size());
-        h.headerSize = sizeof(DiskPacketHeader);
-
-        const uint64_t frameBytes = sizeof(h) + p.data.size();
-        const bool rollAtKeyframe = sp.IsVideo() && sp.IsKeyframe() && (current_->size + frameBytes > kSegmentRollBytes);
-        const bool hardLimit = current_->size + frameBytes > kSegmentHardMaxBytes;
-        if (current_->size > 0 && (rollAtKeyframe || hardLimit)) {
-            RollSegmentLocked();
-            if (!current_) return;
-        }
-        const uint64_t payloadOffset = current_->size + sizeof(h);
-        if (!WriteAll(current_->writer, &h, sizeof(h)) || !WriteAll(current_->writer, p.data.data(), p.data.size())) {
-            SR_ERROR("replay: segment write failed");
-            return;
-        }
-        sp.offset = payloadOffset;
-        sp.segment = current_;
-        current_->size += frameBytes;
-        sp.size = static_cast<uint32_t>(p.data.size());
-        entries_.push_back(std::move(sp));
-        // Flush at keyframes so the on-disk data is always discoverable by readers.
-        if (h.track == kTrackVideo && (h.flags & kPacketFlagKeyframe)) std::fflush(current_->writer);
+        auto entry = PacketIndex(*pkt);
+        entry.ram = std::move(pkt);
+        AppendLocked(std::move(entry), retired);
+        return;
     }
+    const bool keyframe = pkt->IsVideo() && pkt->IsKeyframe();
+    const auto bytes = pkt->data.capacity() + sizeof(Packet) + sizeof(PendingPacket);
+    if (diskStop_ || (diskNeedsKeyframe_ && !keyframe) || diskPendingPackets_ >= kMaxPendingPackets ||
+        bytes > diskQueueLimitBytes_ - diskPendingBytes_ || pkt->data.size() > kSegmentHardMaxBytes - sizeof(DiskPacketHeader)) {
+        ++diskDroppedPackets_;
+        diskNeedsKeyframe_ = true;
+        return;
+    }
+    const auto pts = pkt->ptsUs;
+    const bool wake = diskQueue_.empty();
+    diskQueue_.push_back({std::move(pkt), bytes, diskNeedsKeyframe_});
+    diskNeedsKeyframe_ = false;
+    newestSubmittedPts_ = diskSubmitted_ ? std::max(newestSubmittedPts_, pts) : pts;
+    ++diskSubmitted_;
+    ++diskPendingPackets_;
+    diskPendingBytes_ += bytes;
+    diskPeakPendingBytes_ = std::max(diskPeakPendingBytes_, diskPendingBytes_);
+    lk.unlock();
+    if (wake) diskReady_.notify_one();
+}
 
-    const int64_t pts = entries_.back().ptsUs;
+void ReplayBuffer::DiskWriter(std::wstring directory) {
+    std::shared_ptr<DiskSegment> current;
+    std::vector<PendingPacket> batch;
+    std::vector<StoredPacket> written;
+    batch.reserve(kDiskBatchPackets);
+    written.reserve(kDiskBatchPackets);
+    for (;;) {
+        size_t bytes = 0;
+        {
+            std::unique_lock lk(mu_);
+            diskReady_.wait(lk, [this] { return diskStop_ || !diskQueue_.empty(); });
+            if (diskStop_) break;
+            do {
+                bytes += diskQueue_.front().bytes;
+                batch.push_back(std::move(diskQueue_.front()));
+                diskQueue_.pop_front();
+            } while (!diskQueue_.empty() && batch.size() < kDiskBatchPackets && bytes < kDiskBatchBytes);
+        }
+        bool ok = true;
+        for (const auto& job : batch) {
+            StoredPacket entry;
+            if (!WritePacket(*job.packet, directory, current, entry)) {
+                ok = false;
+                break;
+            }
+            written.push_back(std::move(entry));
+        }
+        if (ok) ok = std::fflush(current->writer) == 0;
+        if (!ok) {
+            SR_ERROR("replay: segment write or flush failed");
+            if (current) CloseWriter(*current);
+            current.reset();
+        }
+
+        const auto count = batch.size();
+        std::array<bool, kDiskBatchPackets> discontinuities{};
+        for (size_t i = 0; i < count; ++i) {
+            discontinuities[i] = batch[i].discontinuity;
+        }
+        batch.clear();  // Release payloads before removing their charge from the byte budget.
+        RetiredSegments retired;
+        {
+            std::lock_guard lk(mu_);
+            if (diskStop_) break;
+            diskPendingBytes_ -= bytes;
+            diskPendingPackets_ -= count;
+            diskCompleted_ += count;
+            if (ok) {
+                for (size_t i = 0; i < written.size(); ++i) {
+                    if (discontinuities[i]) {
+                        // Keep the old prefix available until the recovery keyframe is readable.
+                        while (!entries_.empty()) PopFrontLocked(retired);
+                        hasData_ = false;
+                    }
+                    AppendLocked(std::move(written[i]), retired);
+                }
+            } else {
+                ++diskWriteErrors_;
+                diskDroppedPackets_ += count + diskQueue_.size();
+                diskQueue_.clear();
+                diskCompleted_ = diskSubmitted_;
+                diskPendingBytes_ = 0;
+                diskPendingPackets_ = 0;
+                diskNeedsKeyframe_ = true;
+                newestSubmittedPts_ = hasData_ ? newestPts_ : 0;
+            }
+        }
+        diskCommitted_.notify_all();
+        written.clear();
+    }
+    if (current) CloseWriter(*current);
+}
+
+void ReplayBuffer::AppendLocked(StoredPacket entry, RetiredSegments& retired) {
+    const int64_t pts = entry.ptsUs;
+    const auto size = entry.size;
+    entries_.push_back(std::move(entry));
     if (hasData_) {
         if (pts > newestPts_) newestPts_ = pts;
     } else {
         newestPts_ = pts;
         hasData_ = true;
     }
-    totalBytes_ += static_cast<int64_t>(entries_.back().size);
-    EvictLocked(newestPts_);
+    totalBytes_ += static_cast<int64_t>(size);
+    EvictLocked(newestPts_, retired);
 }
 
-void ReplayBuffer::EvictLocked(int64_t newestPts) {
+void ReplayBuffer::PopFrontLocked(RetiredSegments& retired) {
+    auto& entry = entries_.front();
+    totalBytes_ -= static_cast<int64_t>(entry.size);
+    // A segment destructor closes handles and deletes a file. Run it outside mu_.
+    if (entry.segment && (retired.empty() || retired.back() != entry.segment))
+        retired.push_back(std::move(entry.segment));
+    entries_.pop_front();
+}
+
+void ReplayBuffer::EvictLocked(int64_t newestPts, RetiredSegments& retired) {
     const int64_t cutoff = newestPts - durationUs_ - kRetentionMarginUs;
     while (!entries_.empty()) {
         const StoredPacket& f = entries_.front();
         const bool tooOld = f.ptsUs < cutoff;
         const bool tooBig = maxBytes_ > 0 && totalBytes_ > maxBytes_ && entries_.size() > 1;
         if (!tooOld && !tooBig) break;
-        totalBytes_ -= static_cast<int64_t>(f.size);
-        entries_.pop_front();
+        PopFrontLocked(retired);
     }
     if (totalBytes_ < 0) totalBytes_ = 0;
     if (entries_.empty()) {
@@ -241,10 +385,20 @@ void ReplayBuffer::EvictLocked(int64_t newestPts) {
 }
 
 ReplaySnapshot ReplayBuffer::TakeSnapshot(int64_t windowUs, int64_t endPtsUs) {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock lk(mu_);
     ReplaySnapshot snap;
+    if (resetting_) return snap;
+    if (mode_ == ReplayStorageMode::Disk && diskSubmitted_ != diskCompleted_) {
+        const auto epoch = epoch_;
+        const auto target = diskSubmitted_;
+        const auto cutoff = newestSubmittedPts_;
+        diskCommitted_.wait_for(lk, kSnapshotWriteWait, [this, epoch, target] {
+            return epoch_ != epoch || diskCompleted_ >= target;
+        });
+        if (epoch_ != epoch) return snap;
+        if (endPtsUs < 0 || endPtsUs > cutoff) endPtsUs = cutoff;
+    }
     if (entries_.empty()) return snap;
-    if (mode_ == ReplayStorageMode::Disk && current_ && current_->writer) std::fflush(current_->writer);
 
     // Exclusive upper bound of entries to consider.
     size_t count = entries_.size();
@@ -329,6 +483,10 @@ ReplayBufferStats ReplayBuffer::Stats() const {
     std::lock_guard<std::mutex> lk(mu_);
     ReplayBufferStats st;
     st.mode = mode_;
+    st.diskPendingBytes = diskPendingBytes_;
+    st.diskPeakPendingBytes = diskPeakPendingBytes_;
+    st.diskDroppedPackets = diskDroppedPackets_;
+    st.diskWriteErrors = diskWriteErrors_;
     st.packets = entries_.size();
     st.bytes = totalBytes_ > 0 ? static_cast<size_t>(totalBytes_) : 0;
     if (!entries_.empty()) {
@@ -337,10 +495,6 @@ ReplayBufferStats ReplayBuffer::Stats() const {
             if (e.ptsUs < mn) mn = e.ptsUs;
             if (e.ptsUs > mx) mx = e.ptsUs;
             if (e.IsVideo() && e.IsKeyframe()) ++st.keyframes;
-            if (e.segment) {
-                // count distinct segments cheaply: segment ids strictly increase with arrival order
-                if (st.segments == 0) ++st.segments;
-            }
         }
         uint64_t lastId = 0;
         bool any = false;
@@ -363,19 +517,22 @@ int64_t ReplayBuffer::DurationUs() const {
 }
 
 void ReplayBuffer::SetDuration(int64_t durationUs) {
+    RetiredSegments retired;
     std::lock_guard<std::mutex> lk(mu_);
     durationUs_ = std::max<int64_t>(durationUs, 1000000);
-    if (hasData_) EvictLocked(newestPts_);
+    if (hasData_) EvictLocked(newestPts_, retired);
 }
 
 void ReplayBuffer::SetLimits(int64_t maxBytes) {
+    RetiredSegments retired;
     std::lock_guard<std::mutex> lk(mu_);
     maxBytes_ = maxBytes;
-    if (hasData_) EvictLocked(newestPts_);
+    if (hasData_) EvictLocked(newestPts_, retired);
 }
 
 int64_t ReplayBuffer::NewestPtsUs() const {
     std::lock_guard<std::mutex> lk(mu_);
+    if (mode_ == ReplayStorageMode::Disk && diskSubmitted_) return newestSubmittedPts_;
     return hasData_ ? newestPts_ : 0;
 }
 

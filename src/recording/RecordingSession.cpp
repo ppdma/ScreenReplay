@@ -24,16 +24,23 @@ std::wstring UniquePath(const std::wstring& path) {
     return path;
 }
 
+size_t QueuedBytes(const Packet& p) {
+    return p.data.capacity() + sizeof(Packet) + sizeof(std::shared_ptr<const Packet>);
+}
+
 }  // namespace
 
 struct RecordingSession::Impl {
     size_t maxQueue = 1024;
+    size_t maxQueueBytes = 0;
     RecordingSessionConfig cfg;
     FinalizedCallback onFinalized;
     std::thread worker;
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::shared_ptr<const Packet>> queue;
+    size_t pendingBytes = 0;
+    size_t peakPendingBytes = 0;
     bool stop = false;
     bool dropUntilKey = false;
     std::atomic<bool> active{false};
@@ -132,10 +139,13 @@ struct RecordingSession::Impl {
             if (onFinalized) onFinalized(reportedPath, ok, msg);
         };
 
+        size_t inFlightBytes = 0;
         for (;;) {
             std::shared_ptr<const Packet> pkt;
             {
                 std::unique_lock<std::mutex> lk(mu);
+                pendingBytes -= inFlightBytes;  // The preceding iteration has released its packet.
+                inFlightBytes = 0;
                 cv.wait(lk, [this] { return !queue.empty() || stop; });
                 if (queue.empty()) {
                     if (stop) break;
@@ -143,6 +153,7 @@ struct RecordingSession::Impl {
                 }
                 pkt = std::move(queue.front());
                 queue.pop_front();
+                inFlightBytes = QueuedBytes(*pkt);
             }
             if (!pkt) continue;
             const Packet& p = *pkt;  // shared and read-only: timestamps are rebased via Write() overrides
@@ -177,8 +188,9 @@ struct RecordingSession::Impl {
     }
 };
 
-RecordingSession::RecordingSession(size_t maxQueuePackets) : impl_(std::make_unique<Impl>()) {
+RecordingSession::RecordingSession(size_t maxQueuePackets, size_t maxQueueBytes) : impl_(std::make_unique<Impl>()) {
     impl_->maxQueue = std::max<size_t>(64, maxQueuePackets);
+    impl_->maxQueueBytes = maxQueueBytes;
 }
 RecordingSession::~RecordingSession() { Stop(); }
 
@@ -192,12 +204,17 @@ bool RecordingSession::Start(const RecordingSessionConfig& cfg, FinalizedCallbac
         if (err) *err = "Recording session: invalid path";
         return false;
     }
-    EnsureDir(cfg.directory);
+    if (!EnsureDir(cfg.directory)) {
+        if (err) *err = "Recording session: cannot create output directory";
+        return false;
+    }
     d.cfg = cfg;
     d.onFinalized = std::move(onFinalized);
     d.stop = false;
     d.dropUntilKey = false;
     d.queue.clear();
+    d.pendingBytes = 0;
+    d.peakPendingBytes = 0;
     d.bytesEnqueued.store(0);
     d.bytesWritten.store(0);
     d.droppedPackets.store(0);
@@ -224,24 +241,25 @@ void RecordingSession::Enqueue(std::shared_ptr<const Packet> pkt) {
     const Packet& p = *pkt;
     if (!d.active.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lk(d.mu);
-    if (!d.active.load(std::memory_order_relaxed)) return;
-    if (d.dropUntilKey) {
-        if (p.IsVideo()) {
-            if (!p.IsKeyframe()) {
-                d.droppedPackets.fetch_add(1, std::memory_order_relaxed);
-                d.droppedFrames.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-            d.dropUntilKey = false;
-        }
-    }
-    if (d.queue.size() >= d.maxQueue) {
+    if (!d.active.load(std::memory_order_relaxed) || d.stop) return;
+    const auto charge = QueuedBytes(p);
+    const bool video = p.IsVideo();
+    const bool keyframe = video && p.IsKeyframe();
+    if ((d.dropUntilKey && video && !keyframe) || d.queue.size() >= d.maxQueue ||
+        charge > d.maxQueueBytes - d.pendingBytes) {
         d.droppedPackets.fetch_add(1, std::memory_order_relaxed);
-        if (p.IsVideo()) d.dropUntilKey = true;
+        if (video) {
+            d.droppedFrames.fetch_add(1, std::memory_order_relaxed);
+            d.dropUntilKey = true;
+        }
         return;
     }
-    d.bytesEnqueued.fetch_add(p.data.size(), std::memory_order_relaxed);
+    const auto size = p.data.size();
     d.queue.push_back(std::move(pkt));
+    if (keyframe) d.dropUntilKey = false;
+    d.pendingBytes += charge;
+    d.peakPendingBytes = std::max(d.peakPendingBytes, d.pendingBytes);
+    d.bytesEnqueued.fetch_add(size, std::memory_order_relaxed);
     d.cv.notify_one();
 }
 
@@ -270,6 +288,8 @@ RecordingSessionStats RecordingSession::Stats() const {
     {
         std::lock_guard<std::mutex> lk(const_cast<Impl&>(d).mu);
         s.queueDepth = d.queue.size();
+        s.pendingBytes = d.pendingBytes;
+        s.peakPendingBytes = d.peakPendingBytes;
     }
     s.bytesEnqueued = d.bytesEnqueued.load();
     s.bytesWritten = d.bytesWritten.load();

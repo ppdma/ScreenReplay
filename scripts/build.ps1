@@ -21,9 +21,7 @@ $ninja = Join-Path $vsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\n
 $buildDir = Join-Path $root "build\$Config"
 
 if ($Clean -and (Test-Path $buildDir)) { Remove-Item -Recurse -Force $buildDir }
-if (-not (Test-Path (Join-Path $root "third_party\ffmpeg\include\libavformat\avformat.h"))) {
-    & (Join-Path $PSScriptRoot "fetch-deps.ps1")
-}
+& (Join-Path $PSScriptRoot "fetch-deps.ps1")
 if (-not (Test-Path (Join-Path $buildDir "CMakeCache.txt"))) {
     $configureCmd = "`"$cmake`" -S `"$root`" -B `"$buildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$($Config.Substring(0,1).ToUpper() + $Config.Substring(1)) -DCMAKE_MAKE_PROGRAM=`"$ninja`" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl"
     cmd /c "call `"$vcvars`" >nul && $configureCmd"

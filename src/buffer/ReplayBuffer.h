@@ -5,10 +5,12 @@
 #include "media/Packet.h"
 
 #include <cstdint>
+#include <condition_variable>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace sr {
@@ -49,11 +51,15 @@ struct ReplayBufferStats {
     size_t keyframes = 0;
     size_t segments = 0;
     ReplayStorageMode mode = ReplayStorageMode::Ram;
+    size_t diskPendingBytes = 0;
+    size_t diskPeakPendingBytes = 0;
+    uint64_t diskDroppedPackets = 0;
+    uint64_t diskWriteErrors = 0;
 };
 
 class ReplayBuffer {
 public:
-    ReplayBuffer();
+    explicit ReplayBuffer(size_t diskQueueLimitBytes = 16ULL * 1024 * 1024);
     ~ReplayBuffer();
     ReplayBuffer(const ReplayBuffer&) = delete;
     ReplayBuffer& operator=(const ReplayBuffer&) = delete;
@@ -76,7 +82,8 @@ public:
     void Push(Packet&& p);
 
     // Select keyframe-aligned packets for the last windowUs ending at endPtsUs (<0 = newest).
-    // Cheap: packet payloads are shared, not copied. Keeps disk segments alive while the snapshot exists.
+    // Shares payloads. In disk mode waits briefly for the current queue watermark, then uses
+    // only committed packets. Keeps their segments alive while the snapshot exists.
     ReplaySnapshot TakeSnapshot(int64_t windowUs, int64_t endPtsUs = -1);
 
     // Materializes the payload of a stored packet (copy for RAM, positional read for disk).
@@ -89,16 +96,28 @@ public:
     void SetDuration(int64_t durationUs);
     // Updates the RAM byte limit without discarding data (0 = unlimited).
     void SetLimits(int64_t maxBytes);
-    // Newest PTS currently in the buffer (0 when empty).
+    // Newest accepted PTS, including pending disk writes (0 when empty).
     int64_t NewestPtsUs() const;
     ReplayStorageMode Mode() const;
 
 private:
-    void EvictLocked(int64_t newestPts);
-    void RollSegmentLocked();
-    void CloseCurrentSegmentLocked();
+    struct PendingPacket {
+        std::shared_ptr<const Packet> packet;
+        size_t bytes;
+        bool discontinuity;
+    };
+    using RetiredSegments = std::vector<std::shared_ptr<DiskSegment>>;
+    void PopFrontLocked(RetiredSegments& retired);
+    void AppendLocked(StoredPacket packet, RetiredSegments& retired);
+    void EvictLocked(int64_t newestPts, RetiredSegments& retired);
+    void StopDiskWriter();
+    void ResetIndexLocked(std::deque<StoredPacket>& retired);
+    void DiskWriter(std::wstring directory);
 
+    std::mutex lifecycleMu_;
     mutable std::mutex mu_;
+    std::condition_variable diskReady_;
+    std::condition_variable diskCommitted_;
     std::deque<StoredPacket> entries_;
     int64_t durationUs_ = 300LL * 1000000;
     int64_t maxBytes_ = 0;
@@ -107,8 +126,21 @@ private:
     bool hasData_ = false;
     ReplayStorageMode mode_ = ReplayStorageMode::Ram;
     std::wstring tempDir_;
-    std::shared_ptr<DiskSegment> current_;
-    uint64_t nextSegmentId_ = 1;
+    const size_t diskQueueLimitBytes_;
+    std::thread diskThread_;
+    std::deque<PendingPacket> diskQueue_;
+    size_t diskPendingBytes_ = 0;
+    size_t diskPendingPackets_ = 0;
+    size_t diskPeakPendingBytes_ = 0;
+    uint64_t diskSubmitted_ = 0;
+    uint64_t diskCompleted_ = 0;
+    uint64_t diskDroppedPackets_ = 0;
+    uint64_t diskWriteErrors_ = 0;
+    uint64_t epoch_ = 0;
+    int64_t newestSubmittedPts_ = 0;
+    bool diskStop_ = false;
+    bool resetting_ = false;
+    bool diskNeedsKeyframe_ = false;
 };
 
 }  // namespace sr

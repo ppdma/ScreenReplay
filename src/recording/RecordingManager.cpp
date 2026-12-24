@@ -180,7 +180,7 @@ struct RecordingManager::Impl {
         std::lock_guard<std::mutex> lk(sinksMu);
         const bool re = replayEnabled.load(std::memory_order_relaxed);
         RecordingSession* s = session.get();
-        if (re) replay.Push(p);                // RAM ring stores the shared packet, SSD ring serializes it
+        if (re) replay.Push(p);                // SSD mode queues the shared packet for its writer
         if (s) s->Enqueue(std::move(p));       // writer shares the same packet if replay also holds it
     }
 
@@ -618,15 +618,13 @@ void RecordingManager::SetReplayEnabled(bool enabled) {
     std::lock_guard<std::mutex> lk(d.pipeMu);
     if (enabled) {
         if (d.replayEnabled.load()) return;
-        d.replayEnabled.store(true);
         const Settings s = d.SnapshotSettings();
         if (d.pipeline.IsRunning()) {
-            {
-                std::lock_guard<std::mutex> slk(d.sinksMu);
-                d.ConfigureReplayBuffer(s, true);  // clears the buffer
-            }
+            d.ConfigureReplayBuffer(s, true);
+            d.replayEnabled.store(true);
             d.pipelineNeedsRestart = false;
         } else {
+            d.replayEnabled.store(true);
             std::string err;
             if (!d.StartPipelineLocked(s, &err)) {
                 d.replayEnabled.store(false);
@@ -640,11 +638,11 @@ void RecordingManager::SetReplayEnabled(bool enabled) {
         }
         SR_INFO("instant replay enabled (%lld s)", static_cast<long long>(s.replay.durationSec));
     } else {
-        if (!d.replayEnabled.exchange(false)) return;
         {
             std::lock_guard<std::mutex> slk(d.sinksMu);
-            d.replay.Clear();
+            if (!d.replayEnabled.exchange(false)) return;
         }
+        d.replay.Clear();
         if (!d.recording.load()) {
             d.pipeline.Stop();
         }

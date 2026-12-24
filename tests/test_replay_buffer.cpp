@@ -40,6 +40,8 @@ Packet MakeAudioPacket(int64_t ptsUs, size_t size = 200) {
 // Simulate 60 fps video (keyframe every gopUs) + 48 kHz AAC audio frames (21.333 ms), pushed in
 // chronological order like the real pipeline does.
 void PushMedia(ReplayBuffer& rb, int64_t fromUs, int64_t toUs, int64_t gopUs = 2000000, size_t videoSize = 1000) {
+    const bool disk = rb.Mode() == ReplayStorageMode::Disk;
+    size_t produced = 0;
     const int64_t framesPerSec = 60;
     const int64_t gopFrames = gopUs * framesPerSec / 1000000;
     int64_t vi = fromUs * framesPerSec / 1000000;
@@ -57,7 +59,11 @@ void PushMedia(ReplayBuffer& rb, int64_t fromUs, int64_t toUs, int64_t gopUs = 2
             rb.Push(MakeAudioPacket(at));
             ++ai;
         }
+        // This helper feeds minutes of input without real-time pacing. Let the disk
+        // writer consume each burst, so round-trip tests exercise retention, not overload.
+        if (disk && ++produced % 96 == 0) rb.TakeSnapshot(0);
     }
+    if (disk) rb.TakeSnapshot(0);
 }
 
 bool PayloadMatches(const StoredPacket& sp) {
@@ -134,6 +140,7 @@ TEST_CASE(replay_ram_snapshot_keyframe_alignment) {
     const int64_t window = 5LL * 1000000;
     ReplaySnapshot snap = rb.TakeSnapshot(window);
     CHECK(snap.valid());
+    if (!snap.valid()) return;
     CHECK(snap.packets.front().IsVideo());
     CHECK(snap.packets.front().IsKeyframe());
     // 30 s of media ends with last video frame at 29.98 s; target start = 24.98 s; latest keyframe <= target is 24.0 s.
@@ -162,6 +169,7 @@ TEST_CASE(replay_ram_snapshot_with_explicit_end) {
     // Pre=5s, post=2s triggered at t=15s -> snapshot end = 17s, window = 7s -> start keyframe <= 10s (10.0s).
     ReplaySnapshot snap = rb.TakeSnapshot(7LL * 1000000, 17LL * 1000000);
     CHECK(snap.valid());
+    if (!snap.valid()) return;
     CHECK(snap.packets.front().IsKeyframe());
     CHECK_EQ(snap.startPtsUs, 10LL * 1000000);
     CHECK(snap.endPtsUs <= 17LL * 1000000);
@@ -244,9 +252,10 @@ TEST_CASE(replay_disk_basic_roundtrip) {
     CHECK(st.bytes > 15ULL * 1000000);
     ReplaySnapshot snap = rb.TakeSnapshot(5LL * 1000000);
     CHECK(snap.valid());
+    if (!snap.valid()) return;
     CHECK(snap.packets.front().IsKeyframe());
     CHECK(snap.packets.front().IsVideo());
-    // Packets written to the active segment since the last flush must still be readable (snapshot flushes).
+    // Every packet published in a snapshot must be readable from its segment.
     CHECK(SnapshotPayloadsMatch(snap));
     // Several snapshots share segment references safely.
     ReplaySnapshot snap2 = rb.TakeSnapshot(8LL * 1000000);
@@ -275,6 +284,56 @@ TEST_CASE(replay_disk_snapshot_survives_clear_and_eviction) {
     CHECK(!rb.TakeSnapshot(5000000).valid());
     CHECK(SnapshotPayloadsMatch(snap));  // still alive after buffer Clear
     rb.Clear();  // double clear is safe
+}
+
+TEST_CASE(replay_disk_byte_limit_resumes_at_keyframe) {
+    ReplayBuffer rb(4096);
+    rb.Configure(10'000'000, ReplayStorageMode::Disk, TempDir(L"rb_disk_byte_limit"));
+    rb.Push(MakeVideoPacket(0, true));
+    const auto old = rb.TakeSnapshot(1'000'000);
+    CHECK(old.valid());
+
+    rb.Push(MakeVideoPacket(16'667, false, 8192));
+    rb.Push(MakeVideoPacket(33'334, false));
+    rb.Push(MakeAudioPacket(40'000));
+    CHECK_EQ(rb.Stats().diskDroppedPackets, 3ULL);
+    CHECK_EQ(rb.TakeSnapshot(1'000'000).videoPackets, 1);
+
+    rb.Push(MakeVideoPacket(2'000'000, true));
+    rb.Push(MakeAudioPacket(2'001'000));
+    const auto recovered = rb.TakeSnapshot(5'000'000);
+    CHECK(recovered.valid());
+    CHECK_EQ(recovered.startPtsUs, 2'000'000LL);
+    CHECK_EQ(recovered.packets.size(), static_cast<size_t>(2));
+    CHECK(SnapshotPayloadsMatch(recovered));
+    CHECK(SnapshotPayloadsMatch(old));
+    CHECK(rb.Stats().diskPeakPendingBytes <= 4096);
+    CHECK_EQ(rb.Stats().diskPendingBytes, static_cast<size_t>(0));
+}
+
+TEST_CASE(replay_disk_file_error_recovers_without_publishing_a_gap) {
+    const auto root = std::wstring(TempDir(L"rb_disk_write_error"));
+    const auto parent = JoinPath(root, FormatStrW(L"blocker_%lu", GetCurrentProcessId()));
+    const auto dir = JoinPath(parent, L"segments");
+    FILE* blocker = nullptr;
+    CHECK_EQ(_wfopen_s(&blocker, parent.c_str(), L"wb"), 0);
+    if (!blocker) return;
+    std::fclose(blocker);
+
+    ReplayBuffer rb;
+    rb.Configure(10'000'000, ReplayStorageMode::Disk, dir);
+    rb.Push(MakeVideoPacket(0, true));
+    CHECK(!rb.TakeSnapshot(1'000'000).valid());
+    CHECK_EQ(rb.Stats().diskWriteErrors, 1ULL);
+    CHECK(DeleteFileW(parent.c_str()));
+    CHECK(EnsureDir(dir));
+    rb.Push(MakeVideoPacket(16'667, false));
+    rb.Push(MakeVideoPacket(2'000'000, true));
+    const auto recovered = rb.TakeSnapshot(5'000'000);
+    CHECK(recovered.valid());
+    CHECK_EQ(recovered.startPtsUs, 2'000'000LL);
+    CHECK_EQ(recovered.videoPackets, 1);
+    CHECK(SnapshotPayloadsMatch(recovered));
 }
 
 TEST_CASE(replay_disk_segment_files_cleaned) {
@@ -329,6 +388,7 @@ TEST_CASE(replay_disk_rolls_at_keyframes) {
     CHECK(st.segments <= 6);
     ReplaySnapshot snap = rb.TakeSnapshot(19LL * 1000000);
     CHECK(snap.valid());
+    if (!snap.valid()) return;
     CHECK(snap.packets.front().IsKeyframe());
     CHECK(snap.startPtsUs <= 1000000);
     CHECK(SnapshotPayloadsMatch(snap));
@@ -366,6 +426,7 @@ TEST_CASE(replay_out_of_order_pts_are_tolerated) {
     }
     ReplaySnapshot snap = rb.TakeSnapshot(3LL * 1000000);
     CHECK(snap.valid());
+    if (!snap.valid()) return;
     CHECK(snap.packets.front().IsVideo());
     CHECK(snap.packets.front().IsKeyframe());
     for (const auto& sp : snap.packets) {

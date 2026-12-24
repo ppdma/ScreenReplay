@@ -5,7 +5,7 @@
 **ScreenReplay** — лёгкая нативная программа для Windows 10/11 x64: запись экрана/окна и мгновенные повторы (аналог NVIDIA ShadowPlay Instant Replay). C++20, Win32 + Direct2D, DirectX 11, DXGI Desktop Duplication, Windows Graphics Capture, NVIDIA NVENC, WASAPI, FFmpeg (libavformat/libavcodec/libavfilter, динамические DLL). Без Electron/Python/Java, без телеметрии и облака, без DLL-инъекций и обхода античитов.
 
 - Репозиторий: `C:\OpenCode\ScreenReplay` (remote: `https://github.com/ppdma/ScreenReplay.git`).
-- Текущая выпущенная версия: **0.10.0** (тег `v0.10.0`, коммит `8a76590`).
+- Текущая версия: **0.10.1** (тег `v0.10.1`).
 - Язык общения с пользователем — русский. Языки интерфейса — **только русский и английский**.
 
 ## Что прочитать в начале нового чата
@@ -29,11 +29,11 @@
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Config debug      # или release
-.\build\debug\sr_tests.exe                 # 62 юнит-теста; закрыть работающий ScreenReplay.exe (глобальные хоткеи!)
+.\build\debug\sr_tests.exe                 # 65 юнит-тестов; закрыть работающий ScreenReplay.exe (глобальные хоткеи!)
 .\build\release\sr_tests.exe
 powershell -ExecutionPolicy Bypass -File scripts\integration-test.ps1 -Exe .\build\release\sr_cli.exe
 powershell -ExecutionPolicy Bypass -File scripts\perf-bench.ps1 -Dir .\build\release -WithGuiIdle
-powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -Config release -Version 0.10.0 -NsisDir <nsis-3.11>
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -Config release -Version 0.10.1 -NsisDir <nsis-3.11>
 ```
 
 - `build.ps1` сам подтягивает `vcvars64.bat` из VS Build Tools 2022; `cmake.exe`/`ninja.exe` — из `Common7\IDE\CommonExtensions\Microsoft\CMake`.
@@ -62,7 +62,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -Config release -Ve
 - `src/editor` — `ClipEditor.*`: модель проекта `.sred.json` (JSON v3), `ClipTimeMap` (глобальная скорость + слоу-мо зона), экспорт через NVENC.
 - `src/ui` — Win32 + Direct2D immediate-mode UI: главное окно и страницы (`Pages*.cpp`, `PagesEditor.cpp`), встроенный плеер `MediaPlayer.*` (MFPlay/EVR).
 - `src/tools/SrCli.cpp` — `sr_cli.exe` для интеграционных/перф-тестов.
-- Тесты: `tests/test_*.cpp` (62 шт., собственный мини-фреймворк).
+- Тесты: `tests/test_*.cpp` (65 шт., собственный мини-фреймворк).
 
 ## Ключевые инварианты (полный список — в навыке)
 
@@ -84,7 +84,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -Config release -Ve
 
 ## Текущее состояние и дальнейшие шаги
 
-Подробно — в `docs/HANDOFF.md`. Кратко: все запланированные функции до 0.10.0 включительно реализованы и выпущены. Остались: AMD AMF/Intel QSV (только при наличии железа для проверки), подпись бинарников (после получения сертификата), 8-часовой соак и игровые бенчмарки на целевом ПК, проверка HDR-тонмаппинга на реальном HDR-мониторе, полное покрытие редких строк локализации.
+Подробно — в `docs/HANDOFF.md`. Кратко: все запланированные функции до 0.10.1 включительно реализованы и выпущены. Остались: AMD AMF/Intel QSV (только при наличии железа для проверки), подпись бинарников (после получения сертификата), 8-часовой соак и игровые бенчмарки на целевом ПК, проверка HDR-тонмаппинга на реальном HDR-мониторе, полное покрытие редких строк локализации.
 
 ## Правила работы
 

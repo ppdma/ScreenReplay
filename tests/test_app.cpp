@@ -378,6 +378,38 @@ TEST_CASE(gallery_list_rename_delete_and_trim) {
     CleanDir(dir);
 }
 
+TEST_CASE(recording_session_byte_limit_drops_video_until_keyframe) {
+    RecordingSession session(64, 4096);
+    RecordingSessionConfig cfg;
+    cfg.directory = TestDir(L"rec_byte_budget");
+    cfg.baseName = L"queue_budget";
+    std::string err;
+    const bool started = session.Start(cfg, {}, &err);
+    CHECK(started);
+    if (!started) return;
+
+    Packet key;
+    key.flags = kPacketFlagKeyframe;
+    key.data.reserve(8192);
+    key.data.resize(128);  // Charge the retained capacity, not only the payload.
+    session.Enqueue(std::move(key));
+    Packet delta;
+    delta.data.resize(100);
+    session.Enqueue(std::move(delta));
+    Packet audio;
+    audio.track = kTrackSystemAudio;
+    audio.data.resize(100);
+    session.Enqueue(std::move(audio));
+    session.Stop();
+
+    const auto stats = session.Stats();
+    CHECK_EQ(stats.droppedPackets, 2ULL);
+    CHECK_EQ(stats.droppedFrames, 2ULL);
+    CHECK_EQ(stats.bytesEnqueued, 100ULL);
+    CHECK(stats.peakPendingBytes >= 100 && stats.peakPendingBytes <= 4096);
+    CHECK_EQ(stats.pendingBytes, static_cast<size_t>(0));
+}
+
 TEST_CASE(recording_session_recover_mkv_part) {
     const std::wstring dir = TestDir(L"recover");
     CleanDir(dir);

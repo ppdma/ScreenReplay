@@ -45,15 +45,16 @@ jobs:
 
       - name: Package portable zip and installer
         shell: pwsh
-        run: ./scripts/package.ps1 -Config release -Version 0.10.0 -NsisDir "$env:NSIS_DIR" -SkipBuild
+        run: ./scripts/package.ps1 -Config release -Version 0.10.1 -NsisDir "$env:NSIS_DIR" -SkipBuild
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ScreenReplay-0.10.0-win64
+          name: ScreenReplay-0.10.1-win64
           path: |
-            dist/ScreenReplay-0.10.0-portable-win64.zip
-            dist/ScreenReplay-0.10.0-setup.exe
+            dist/ScreenReplay-0.10.1-portable-win64.zip
+            dist/ScreenReplay-0.10.1-setup.exe
+            dist/ScreenReplay-0.10.1-SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Attach artifacts to GitHub release (tags only)
@@ -61,6 +62,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/ScreenReplay-0.10.0-portable-win64.zip
-            dist/ScreenReplay-0.10.0-setup.exe
+            dist/ScreenReplay-0.10.1-portable-win64.zip
+            dist/ScreenReplay-0.10.1-setup.exe
+            dist/ScreenReplay-0.10.1-SHA256SUMS.txt
+          fail_on_unmatched_files: true
+          body: |
+            - SSD replay writes run on a separate thread with a 16 MiB queue.
+            - The recording queue is capped at 64 MiB.
+            - Fixed automatic looping in the built-in player.
+            - Slow-motion processing streams PCM in chunks.
+            - FFmpeg release archive is pinned and verified by SHA-256.
+
+            Local validation: 65 unit tests in Debug and Release, 19 extended GPU integration checks, and a 120-second 1080p60 SSD replay test.
           generate_release_notes: true
